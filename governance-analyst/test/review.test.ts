@@ -30,6 +30,8 @@ describe("gov review", () => {
     openQuestions: [],
     suggestedVote: { vote: "Yes", confidence: 0.6, reason: "r" },
     conflictOfInterest: { applies: false, reason: "none" },
+    pastVotes: "No earlier votes of this type.",
+    rationale: { en: "We vote Yes: it is an info action with a verified anchor.", es: "Votamos Sí: es una acción informativa con el anchor verificado." },
     figures: [{ label: "deposit", value: "100000 ADA", source: "FACTS.deposit.ada" }],
   };
   const completer: Completer = { model: "fake", async complete() { return JSON.stringify(answer); } };
@@ -60,22 +62,50 @@ describe("gov review", () => {
 
   it("records the decision, writes the final rationale, and hashes it like cardano-cli", async () => {
     const r = await reviewAction(key, actions, {
-      vote: "No",
-      reason: "The proposer's document does not say who is accountable.",
+      vote: "Yes",
+      reason: "Informative, and the anchor verifies.",
       decidedBy: { person: "Matías Falcone", role: "DRep" },
       now: () => new Date("2026-11-04T02:00:00Z"),
     });
-    expect(r.decision).toMatchObject({ vote: "No", suggestedVote: "Yes", agreesWithAnalysis: false, decidedBy: { person: "Matías Falcone" } });
+    expect(r.decision).toMatchObject({ vote: "Yes", suggestedVote: "Yes", agreesWithAnalysis: true, decidedBy: { person: "Matías Falcone" } });
     const rationaleBytes = await readFile(r.files.rationale);
     expect(anchorDigest(rationaleBytes)).toBe(r.decision.rationale.anchorHash);
     const rationale = JSON.parse(rationaleBytes.toString("utf8")) as { body: { comment: string } };
-    expect(rationale.body.comment).toContain("VOTE: No.");
-    expect(rationale.body.comment).toContain("Why we vote this way: The proposer's document");
-    expect(rationale.body.comment).toContain("the AI analysis suggested Yes");
-    expect(rationale.body.comment).not.toContain("draft");
+    expect(rationale.body.comment.startsWith("VOTE: Yes.\n\nWhy we vote this way: Informative")).toBe(true);
+    expect(rationale.body.comment).toContain("We vote Yes");
+    expect(rationale.body.comment).toContain("Votamos Sí");
+    expect(r.decision.rationale.url).toBeUndefined();
     const decision = JSON.parse(await readFile(r.files.decision, "utf8"));
     expect(decision.analysisDigest).toMatch(/^[0-9a-f]{64}$/);
     expect(r.files.decisionSignature).toBeUndefined();
+  });
+
+  it("refuses to publish a draft that argues the other vote; a rationale of your own is fine", async () => {
+    const decidedBy = { person: "Matías Falcone", role: "DRep" };
+    await expect(reviewAction(key, actions, { vote: "No", reason: "Not accountable.", decidedBy })).rejects.toThrow(/argues Yes and you decided No/);
+    const r = await reviewAction(key, actions, { vote: "No", reason: "Not accountable.", rationaleComment: "VOTE: No.\n\nWe vote No: nobody is accountable.", decidedBy });
+    expect(r.decision).toMatchObject({ vote: "No", agreesWithAnalysis: false });
+    const rationale = JSON.parse(await readFile(r.files.rationale, "utf8")) as { body: { comment: string } };
+    expect(rationale.body.comment).toBe("VOTE: No.\n\nWe vote No: nobody is accountable.");
+  });
+
+  it("records the rationale GovTool published: its exact bytes, its hash, where it lives", async () => {
+    const decidedBy = { person: "Matías Falcone", role: "DRep" };
+    const draft = JSON.parse(await readFile(path.join(actions.dir(key), "rationale.draft.jsonld"), "utf8")) as { body: { comment: string } };
+    // What GovTool builds from the pasted text: CIP-100 JSON-LD, pretty-printed with two spaces, no trailing newline.
+    const govtoolFile = (comment: string) => new TextEncoder().encode(JSON.stringify({ "@context": { "@language": "en-us" }, hashAlgorithm: "blake2b-256", body: { comment } }, null, 2));
+    const bytes = govtoolFile(draft.body.comment);
+    const url = "ipfs://bafkreigovtoolfixture";
+    const r = await reviewAction(key, actions, { vote: "Yes", reason: "ok", decidedBy, externalRationale: { url, bytes } });
+    expect(new Uint8Array(await readFile(r.files.rationale))).toEqual(bytes);
+    expect(r.decision.rationale).toMatchObject({ anchorHash: anchorDigest(bytes), bytes: bytes.length, url, editedFromDraft: false });
+
+    const edited = govtoolFile("VOTE: No\n\nWe vote No after all.");
+    const r2 = await reviewAction(key, actions, { vote: "No", reason: "changed my mind", decidedBy, externalRationale: { url, bytes: edited, expectedHash: anchorDigest(edited) } });
+    expect(r2.decision.rationale.editedFromDraft).toBe(true);
+
+    await expect(reviewAction(key, actions, { vote: "Yes", reason: "ok", decidedBy, externalRationale: { url, bytes, expectedHash: "0".repeat(64) } })).rejects.toThrow(/hashes to/);
+    await expect(reviewAction(key, actions, { vote: "Yes", reason: "ok", decidedBy, externalRationale: { url, bytes: new TextEncoder().encode("<html>") } })).rejects.toThrow(/not JSON/);
   });
 
   it("signs analysis and decision with the analysis key; anyone verifies with the public key", async () => {

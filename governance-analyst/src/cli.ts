@@ -7,7 +7,10 @@ import { fileURLToPath } from "node:url";
 import { AnalysisRejected, loadSystemPrompt } from "./analysis.js";
 import { analyseAction } from "./analyse.js";
 import { syncConstitution } from "./constitution-sync.js";
-import { anthropicCompleter } from "./model.js";
+import { DrepStore } from "./drep.js";
+import { fetchBytes } from "./anchor.js";
+import { anthropicCompleter, ModelStopped, type Effort } from "./model.js";
+import { renderWatch, watch } from "./watch.js";
 import { anchorUrl, hashFile, publish } from "./publish.js";
 import { decidedByFromEscalation, reviewAction, type Vote } from "./review.js";
 import { AlmaRefusal, guard, loadAgentSigner, loadAlma, selfIssuer, type Command } from "./alma.js";
@@ -16,12 +19,14 @@ import { KoiosClient } from "./koios.js";
 import { ActionStore, ConstitutionStore } from "./store.js";
 
 /**
- * gov ingest [--all]      list governance actions, verify anchors, store them
+ * gov ingest [--all]      list governance actions, verify anchors, store them (and the DRep's votes, with DREP_ID)
+ * gov watch [--days N] [--json]   new actions since the last run, and those expiring within N days (7); exit 5 if any needs attention
  * gov list                what is stored, with each anchor's verdict
  * gov constitution        the Constitution in force, verified and split into citable sections
  * gov analyse <tx>-<ix>   the analysis: facts + Constitution + the proposer's document -> model -> checks -> files
- * gov review <tx>-<ix> --vote Yes|No|Abstain --reason "..." [--comment-file f]
- *                         the human's decision: final rationale + its anchor hash, decision.json, signatures
+ * gov review <tx>-<ix> --vote Yes|No|Abstain --reason "..." [--comment-file f | --anchor-url ipfs://… [--anchor-hash h]]
+ *                         the human's decision: final rationale + its anchor hash, decision.json, signatures;
+ *                         --anchor-url records the rationale GovTool published instead of writing our own
  * gov whoami              the agent's ALMA: identity, principal, delegation, rules, almaVersion, key id
  * gov publish [--all]     copy decided actions into cardano-governance/votes/ and regenerate its README
  * gov anchor <tx>-<ix> --commit <sha> [--check]   the immutable raw URL for the vote's anchor, and its hash
@@ -46,6 +51,14 @@ async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
   const store = new ActionStore(env("DATA_DIR", "./data")!);
   const network = env("CARDANO_NETWORK", "cardano:mainnet")!;
+  const dataDir = env("DATA_DIR", "./data")!;
+  const drepId = env("DREP_ID");
+  const drep = drepId ? { id: drepId, store: new DrepStore(dataDir) } : undefined;
+  const anchorOptions = () => ({
+    maxBytes: Number(env("ANCHOR_MAX_BYTES", "2000000")),
+    timeoutMs: Number(env("ANCHOR_TIMEOUT_MS", "20000")),
+    ipfsGateway: env("IPFS_GATEWAY"),
+  });
   // Every command that acts reads the agent's ALMA first and refuses outside it.
   const almaFor = async (cmd: Command, ctx: { actionType?: string; includeUndecided?: boolean } = {}) => {
     const alma = loadAlma(projectDir);
@@ -58,17 +71,28 @@ async function main(argv: string[]): Promise<number> {
       const koios = new KoiosClient({ baseUrl: env("KOIOS_BASE_URL"), apiKey: env("KOIOS_API_KEY") });
       const summary = await ingest(koios, store, {
         all: rest.includes("--all"),
-        anchor: {
-          maxBytes: Number(env("ANCHOR_MAX_BYTES", "2000000")),
-          timeoutMs: Number(env("ANCHOR_TIMEOUT_MS", "20000")),
-          ipfsGateway: env("IPFS_GATEWAY"),
-        },
+        anchor: anchorOptions(),
+        drep,
         log: (line) => console.log(line),
       });
       console.log(
         `\n${summary.ingested} of ${summary.seen} actions ingested: ${summary.verified} verified, ${summary.mismatch} mismatch, ${summary.unavailable} unavailable, ${summary.none} without anchor`
       );
+      if (!drep) console.log("DREP_ID not set: the DRep's voting record was not refreshed");
       return summary.mismatch > 0 ? 2 : 0;
+    }
+    case "watch": {
+      await almaFor("watch");
+      const i = rest.indexOf("--days");
+      const days = i >= 0 ? Number(rest[i + 1]) : 7;
+      if (!Number.isFinite(days) || days < 0) {
+        console.error("usage: gov watch [--days N] [--json]");
+        return 1;
+      }
+      const koios = new KoiosClient({ baseUrl: env("KOIOS_BASE_URL"), apiKey: env("KOIOS_API_KEY") });
+      const report = await watch(koios, store, dataDir, { drep, days });
+      console.log(rest.includes("--json") ? JSON.stringify(report, null, 2) : renderWatch(report, days));
+      return report.needsAttention ? 5 : 0;
     }
     case "constitution": {
       await almaFor("constitution");
@@ -104,9 +128,12 @@ async function main(argv: string[]): Promise<number> {
       try {
         await analyseAction(key, store, new ConstitutionStore(env("DATA_DIR", "./data")!), {
           system: await loadSystemPrompt(promptsDir),
-          completer: anthropicCompleter(env("ANALYSIS_MODEL", "claude-sonnet-4-5")!),
+          completer: anthropicCompleter(env("ANALYSIS_MODEL", "claude-opus-5-5")!, env("ANALYSIS_EFFORT", "high") as Effort),
           conflictOfInterestPolicy: policy,
+          drepHistory: drep ? await drep.store.read() : undefined,
           analysisUrlTemplate: env("ANALYSIS_URL_TEMPLATE"),
+          // Only for the approximate date in govtool.md; without it the epoch alone is shown.
+          tip: await new KoiosClient({ baseUrl: env("KOIOS_BASE_URL"), apiKey: env("KOIOS_API_KEY") }).tip().catch(() => undefined),
           maxAttempts: Number(env("ANALYSIS_MAX_ATTEMPTS", "3")),
           provenance: { agent: alma.identity!.id, almaVersion: alma.almaVersion },
           log: (line) => console.log(line),
@@ -116,6 +143,10 @@ async function main(argv: string[]): Promise<number> {
         if (err instanceof AnalysisRejected) {
           console.error(`rejected (${err.check}); nothing written:`);
           for (const p of err.problems) console.error(`  - ${p}`);
+          return 3;
+        }
+        if (err instanceof ModelStopped) {
+          console.error(err.message);
           return 3;
         }
         throw err;
@@ -129,18 +160,29 @@ async function main(argv: string[]): Promise<number> {
       };
       const vote = flag("vote") as Vote | undefined;
       const reason = flag("reason");
-      if (!key || !vote || !["Yes", "No", "Abstain"].includes(vote) || !reason) {
-        console.error('usage: gov review <tx>-<ix> --vote Yes|No|Abstain --reason "why" [--comment-file rationale-comment.txt]');
+      const anchorUrlFlag = flag("anchor-url");
+      const commentFile = flag("comment-file");
+      if (!key || !vote || !["Yes", "No", "Abstain"].includes(vote) || !reason || (anchorUrlFlag && commentFile)) {
+        console.error('usage: gov review <tx>-<ix> --vote Yes|No|Abstain --reason "why" [--comment-file rationale-comment.txt | --anchor-url ipfs://… [--anchor-hash <hex>]]');
         return 1;
       }
       const alma = await almaFor("review");
       const decidedBy = await decidedByFromEscalation(path.join(projectDir, "escalation.yaml"));
       const signer = await loadAgentSigner(alma);
-      const commentFile = flag("comment-file");
+      let externalRationale: { url: string; bytes: Uint8Array; expectedHash?: string } | undefined;
+      if (anchorUrlFlag) {
+        const got = await fetchBytes(anchorUrlFlag, anchorOptions());
+        if (!got.ok) {
+          console.error(`could not download ${anchorUrlFlag}: ${got.reason}; nothing recorded`);
+          return 1;
+        }
+        externalRationale = { url: anchorUrlFlag, bytes: got.bytes, expectedHash: flag("anchor-hash") };
+      }
       const r = await reviewAction(key, store, {
         vote,
         reason,
         rationaleComment: commentFile ? await readFile(commentFile, "utf8") : undefined,
+        externalRationale,
         decidedBy,
         signer,
         issuer: selfIssuer(alma.identity!.id),
@@ -150,7 +192,12 @@ async function main(argv: string[]): Promise<number> {
       console.log(`rationale: ${r.files.rationale}`);
       console.log(`anchor hash (= cardano-cli hash anchor-data --file-text): ${r.decision.rationale.anchorHash}`);
       if (r.files.decisionSignature) console.log(`signed by ${alma.identity!.id}: ${r.files.analysisSignature}, ${r.files.decisionSignature} (kid ${signer.kid})`);
-      console.log("next: publish rationale.jsonld at a fixed URL, then vote with the Ledger per cardano-governance/docs/runbooks/drep-vote.md");
+      if (r.decision.rationale.url) {
+        console.log(`anchor: ${r.decision.rationale.url}${r.decision.rationale.editedFromDraft ? " (text edited from the draft)" : " (the draft text, unedited)"}`);
+        console.log("next: `gov publish`, then commit in cardano-governance");
+      } else {
+        console.log("next: publish rationale.jsonld at a fixed URL, then vote with the Ledger per cardano-governance/docs/runbooks/drep-vote.md");
+      }
       return 0;
     }
     case "keygen": {
@@ -223,12 +270,12 @@ async function main(argv: string[]): Promise<number> {
       for (const key of keys) {
         const check = await store.readCheck(key);
         const onchain = await store.readOnchain(key);
-        console.log(`${(check?.anchor.status ?? "?").padEnd(11)} ${key}  ${onchain?.proposal_type ?? "?"}  ${check?.checkedAt ?? ""}`);
+        console.log(`${(check?.anchor.status ?? "?").padEnd(11)} ${key}  ${onchain?.proposal_id ?? "?"}  ${onchain?.proposal_type ?? "?"}  ${check?.checkedAt ?? ""}`);
       }
       return 0;
     }
     default:
-      console.error("usage: gov <ingest [--all] | constitution | analyse <key> | review <key> --vote V --reason R | publish [--all] | anchor <key> --commit <sha> [--check] | hash <file> | whoami | list>");
+      console.error("usage: gov <ingest [--all] | watch [--days N] [--json] | constitution | analyse <key> | review <key> --vote V --reason R | publish [--all] | anchor <key> --commit <sha> [--check] | hash <file> | whoami | list>");
       return 1;
   }
 }

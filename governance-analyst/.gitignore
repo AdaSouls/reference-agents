@@ -1,2 +1,4 @@
 data/
 .keys/
+# The ALMA signing key of this project: never commit it.
+.alma/issuer.key

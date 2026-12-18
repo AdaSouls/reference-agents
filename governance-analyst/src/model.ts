@@ -16,18 +16,38 @@ export interface Completer {
   complete(system: string, user: string, maxTokens?: number, history?: Turn[]): Promise<string>;
 }
 
-export function anthropicCompleter(model: string): Completer {
+/** The model stopped without a usable answer (declined, or ran out of tokens). Nothing is written. */
+export class ModelStopped extends Error {}
+
+export type Effort = "low" | "medium" | "high" | "max";
+
+/**
+ * Claude Opus 5.5 by default. Thinking is always on for it (adaptive) and
+ * sampling parameters are rejected, so the depth is set with `effort`:
+ * `high`, because this is a judgement over a long document where quality
+ * matters more than cost. Streamed, so a long answer does not hit the
+ * HTTP timeout. Repeatability comes from the checks on the answer, not
+ * from temperature.
+ */
+export function anthropicCompleter(model: string, effort: Effort = "high"): Completer {
   const client = new Anthropic();
   return {
     model,
-    async complete(system, user, maxTokens = 8000, history = []) {
-      const res = await client.messages.create({
-        model,
-        max_tokens: maxTokens,
-        temperature: 0,
-        system,
-        messages: [{ role: "user", content: user }, ...history],
-      });
+    async complete(system, user, maxTokens = 64_000, history = []) {
+      const res = await client.messages
+        .stream({
+          model,
+          max_tokens: maxTokens,
+          output_config: { effort },
+          system,
+          messages: [{ role: "user", content: user }, ...history],
+        })
+        .finalMessage();
+      if (res.stop_reason === "refusal") {
+        const details = (res as { stop_details?: { category?: string | null; explanation?: string | null } | null }).stop_details;
+        throw new ModelStopped(`the model declined (${details?.category ?? "no category"}${details?.explanation ? `: ${details.explanation}` : ""}); nothing written`);
+      }
+      if (res.stop_reason === "max_tokens") throw new ModelStopped(`the answer hit max_tokens (${maxTokens}) and is incomplete; nothing written`);
       return res.content
         .filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text")
         .map((b) => b.text)

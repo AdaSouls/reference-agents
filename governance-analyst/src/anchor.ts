@@ -74,21 +74,24 @@ export function resolveAnchorUrl(url: string, ipfsGateway?: string): string | un
   return resolveAnchorUrls(url, ipfsGateway)[0];
 }
 
-export async function fetchAnchor(
-  url: string | null | undefined,
-  expectedHash: string | null | undefined,
-  options: FetchAnchorOptions = {}
-): Promise<FetchedAnchor> {
-  if (!url || !expectedHash) return { check: { status: "none" } };
+export type Fetched =
+  | { ok: true; bytes: Uint8Array; contentType?: string; fetchedFrom: string }
+  | { ok: false; reason: string; fetchedFrom?: string };
+
+/**
+ * Download what a URL points at (ipfs:// through the gateways, in order),
+ * within the size and time limits, without judging the bytes. The caller
+ * decides what they must hash to.
+ */
+export async function fetchBytes(url: string, options: FetchAnchorOptions = {}): Promise<Fetched> {
   const targets = resolveAnchorUrls(url, options.ipfsGateway);
   if (targets.length === 0) {
     const reason = url.startsWith("ipfs://") && !options.ipfsGateway ? `ipfs anchor and no IPFS_GATEWAY configured: ${url}` : `unsupported url: ${url}`;
-    return { check: { status: "unavailable", reason } };
+    return { ok: false, reason };
   }
   const fetchImpl = options.fetch ?? fetch;
   const maxBytes = options.maxBytes ?? 2_000_000;
   const timeoutMs = options.timeoutMs ?? 20_000;
-  const expected = expectedHash.toLowerCase();
   const failures: string[] = [];
   for (const target of targets) {
     let res: Response;
@@ -113,11 +116,23 @@ export async function fetchAnchor(
       failures.push(`${target}: body ${bytes.length} > ${maxBytes}`);
       continue;
     }
-    const digest = anchorDigest(bytes);
-    const contentType = res.headers.get("content-type") ?? undefined;
-    if (digest === expected) return { check: { status: "verified", digest, bytes: bytes.length }, bytes, contentType, fetchedFrom: target };
-    // A mismatch is a verdict about the content, not about the gateway: stop here and keep the evidence.
-    return { check: { status: "mismatch", digest, expected, bytes: bytes.length }, bytes, contentType, fetchedFrom: target };
+    return { ok: true, bytes, contentType: res.headers.get("content-type") ?? undefined, fetchedFrom: target };
   }
-  return { check: { status: "unavailable", reason: failures.length === 1 ? failures[0].replace(/^[^:]+:\/\/[^ ]+: /, "") : failures.join(" | ") }, fetchedFrom: targets[0] };
+  return { ok: false, reason: failures.length === 1 ? failures[0].replace(/^[^:]+:\/\/[^ ]+: /, "") : failures.join(" | "), fetchedFrom: targets[0] };
+}
+
+export async function fetchAnchor(
+  url: string | null | undefined,
+  expectedHash: string | null | undefined,
+  options: FetchAnchorOptions = {}
+): Promise<FetchedAnchor> {
+  if (!url || !expectedHash) return { check: { status: "none" } };
+  const got = await fetchBytes(url, options);
+  if (!got.ok) return { check: { status: "unavailable", reason: got.reason }, fetchedFrom: got.fetchedFrom };
+  const digest = anchorDigest(got.bytes);
+  const expected = expectedHash.toLowerCase();
+  const base = { bytes: got.bytes, contentType: got.contentType, fetchedFrom: got.fetchedFrom };
+  // A mismatch is a verdict about the content, not about the gateway: stop at the first bytes and keep the evidence.
+  if (digest === expected) return { check: { status: "verified", digest, bytes: got.bytes.length }, ...base };
+  return { check: { status: "mismatch", digest, expected, bytes: got.bytes.length }, ...base };
 }

@@ -3,21 +3,27 @@ import path from "node:path";
 import { anchorDigest } from "./anchor.js";
 import { AnalysisRejected, PROMPT_VERSION, buildPrompt, draftRationale, parseModelJson, renderMarkdown, validateAnalysis, type Analysis, type AnalysisRecord } from "./analysis.js";
 import { splitConstitution } from "./constitution.js";
+import { relevantVotes, type DrepHistory } from "./drep.js";
+import { renderGovtool } from "./govtool.js";
 import { buildFacts, describeProposalDocument, type Facts } from "./facts.js";
+import { endOfEpoch, type Tip } from "./koios.js";
 import type { Completer, Turn } from "./model.js";
+import { plainTitle } from "./watch.js";
 import type { ActionStore, ConstitutionStore } from "./store.js";
 
 /**
  * `gov analyse <tx>-<ix>`: facts from the store, Constitution in force,
- * one model call, checks, then analysis.json / analysis.md /
- * rationale.draft.jsonld next to the action's data. Nothing here signs,
- * publishes or decides.
+ * the DRep's earlier votes, one model call, checks, then analysis.json /
+ * analysis.md / rationale.draft.jsonld / govtool.md next to the action's
+ * data. Nothing here signs, publishes or decides.
  */
 
 export interface AnalyseOptions {
   system: string;
   completer: Completer;
   conflictOfInterestPolicy: string;
+  /** The DRep's voting record (`gov ingest` with DREP_ID); undefined = not configured. */
+  drepHistory?: DrepHistory;
   /**
    * Model answers allowed before giving up (default 3). A rejected answer
    * is sent back with the exact problems; the checks are never relaxed.
@@ -27,6 +33,8 @@ export interface AnalyseOptions {
   provenance: { agent: string | null; almaVersion: string };
   /** URL the rationale will point at; `{key}` is replaced. */
   analysisUrlTemplate?: string;
+  /** Koios tip, for the approximate end of the voting window in govtool.md; undefined = epoch only. */
+  tip?: Tip;
   now?: () => Date;
   log?: (line: string) => void;
 }
@@ -34,7 +42,7 @@ export interface AnalyseOptions {
 export interface AnalyseResult {
   record: AnalysisRecord;
   facts: Facts;
-  files: { json: string; markdown: string; rationale: string };
+  files: { json: string; markdown: string; rationale: string; govtool: string };
 }
 
 export async function analyseAction(
@@ -61,7 +69,8 @@ export async function analyseAction(
     bytes = undefined;
   }
   const document = describeProposalDocument(bytes);
-  const prompt = buildPrompt(options.system, { facts, constitution: split, document, conflictOfInterestPolicy: options.conflictOfInterestPolicy });
+  const pastVotes = options.drepHistory ? relevantVotes(options.drepHistory, facts.type, key) : undefined;
+  const prompt = buildPrompt(options.system, { facts, constitution: split, document, conflictOfInterestPolicy: options.conflictOfInterestPolicy, pastVotes });
   log(`analysing ${key} (${facts.type}) with ${options.completer.model}; anchor ${facts.anchor.status}; document ${document.format}`);
 
   const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
@@ -106,6 +115,7 @@ export async function analyseAction(
       { name: "koios", ref: "/proposal_list", digest: await sha256Hex(new TextEncoder().encode(JSON.stringify(onchain))) },
       { name: "anchor", ref: facts.anchor.url ?? "(none)", digest: bytes ? anchorDigest(bytes) : null },
       { name: "constitution", ref: hash, digest: hash },
+      ...(options.drepHistory ? [{ name: "koios" as const, ref: options.drepHistory.source, digest: options.drepHistory.digest }] : []),
     ],
     constitutionHash: hash,
     promptVersion: PROMPT_VERSION,
@@ -121,11 +131,20 @@ export async function analyseAction(
   };
 
   const dir = actions.dir(key);
-  const files = { json: path.join(dir, "analysis.json"), markdown: path.join(dir, "analysis.md"), rationale: path.join(dir, "rationale.draft.jsonld") };
+  const files = {
+    json: path.join(dir, "analysis.json"),
+    markdown: path.join(dir, "analysis.md"),
+    rationale: path.join(dir, "rationale.draft.jsonld"),
+    govtool: path.join(dir, "govtool.md"),
+  };
   const url = (options.analysisUrlTemplate ?? "https://github.com/AdaSouls/cardano-governance/blob/main/votes/{key}/analysis.md").replace("{key}", key);
   await writeFile(files.json, JSON.stringify(record, null, 2) + "\n");
   await writeFile(files.markdown, renderMarkdown(record, facts, split));
   await writeFile(files.rationale, JSON.stringify(draftRationale(record, facts, url), null, 2) + "\n");
+  await writeFile(files.govtool, renderGovtool(record, facts, url, {
+    title: plainTitle(document.title),
+    deadline: facts.expiresEpoch != null && options.tip ? new Date(endOfEpoch(facts.expiresEpoch, options.tip) * 1000).toISOString() : null,
+  }));
   log(`suggested ${analysis.suggestedVote.vote} (confidence ${analysis.suggestedVote.confidence}); ${analysis.openQuestions.length} open questions; written to ${dir}`);
   return { record, facts, files };
 }

@@ -6,6 +6,8 @@ sources:
     network: cardano:mainnet
     endpoints:
       - /proposal_list
+      - /tip                          # current epoch, for expiry dates (gov watch)
+      - /drep_votes?_drep_id=         # the AdaSouls DRep's own record (DREP_ID)
       - /proposal_voting_summary?_proposal_id=
       - /proposal_votes?_proposal_id=
       - /drep_info
@@ -18,3 +20,7 @@ sources:
   - name: constitution
     kind: on-chain anchored document
     trust: "untrusted bytes; accepted only if the hash matches the on-chain constitution anchor"
+  - name: govtool-rationale
+    kind: the vote rationale GovTool built from our text and pinned to IPFS
+    trust: "untrusted bytes; gov review hashes what it downloads (never a hash copied from a screen), checks it against --anchor-hash when given, and requires a CIP-100 body.comment"
+    fetch: "the ipfs:// URL the person pastes, through IPFS_GATEWAY, with size and time limits"

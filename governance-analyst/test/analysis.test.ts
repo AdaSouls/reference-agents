@@ -4,7 +4,9 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { anchorDigest } from "../src/anchor.js";
 import { analyseAction } from "../src/analyse.js";
-import { AnalysisRejected, buildPrompt, checkCitations, checkFigures, loadSystemPrompt, parseModelJson, validateAnalysis, type Analysis } from "../src/analysis.js";
+import { renderGovtool } from "../src/govtool.js";
+import { AnalysisRejected, buildPrompt, guardrailsFor, checkCitations, checkFigures, checkRationale, GOVTOOL_MAX_CHARS, loadSystemPrompt, parseModelJson, rationaleText, RATIONALE_MAX_CHARS, validateAnalysis, type Analysis } from "../src/analysis.js";
+import type { DrepHistory } from "../src/drep.js";
 import { splitConstitution } from "../src/constitution.js";
 import { buildFacts, describeProposalDocument, lovelaceToAda, resolveFactPath } from "../src/facts.js";
 import { ingestOne } from "../src/ingest.js";
@@ -39,6 +41,11 @@ function goodAnalysis(): Analysis {
     openQuestions: ["Why does the anchor not hash to the on-chain value?"],
     suggestedVote: { vote: "No", confidence: 0.7, reason: "An unverifiable document cannot support a 1000000 ADA withdrawal." },
     conflictOfInterest: { applies: false, reason: "No party named in the policy is involved." },
+    pastVotes: "No earlier votes on treasury withdrawals are on record.",
+    rationale: {
+      en: "We vote No. The anchored document does not hash to the value on chain, so we cannot tell what the proposer committed to, and a withdrawal of 1000000 ADA needs a document we can verify (art-1-sec-1).",
+      es: "Votamos No. El documento anclado no coincide con el hash on-chain, así que no sabemos a qué se comprometió quien propone, y un retiro de 1000000 ADA necesita un documento verificable (art-1-sec-1).",
+    },
     figures: [
       { label: "requested withdrawal", value: "1000000 ADA", source: "FACTS.withdrawals[0].ada" },
       { label: "deposit", value: "100000 ADA", source: "FACTS.deposit.ada" },
@@ -183,6 +190,102 @@ describe("the prompt", () => {
   });
 });
 
+describe("the guardrails in the prompt", () => {
+  it("gives the full text of the guardrails for the action's type, and only those", async () => {
+    const p = await fixtureProposal(0);
+    const base = buildFacts(p, { key: "k", proposalId: p.proposal_id, checkedAt: "", anchorUrl: null, anchorHash: null, anchor: { status: "verified", digest: "", bytes: 1 } });
+    const split = {
+      sections: [],
+      guardrails: [
+        { id: "PARAM-02a", section: "app-1-s2-guardrails", checkable: true, startLine: 1, text: "PARAM-02a (y) parameter text" },
+        { id: "TREASURY-02a", section: "app-1-s3-guardrails", checkable: false, startLine: 2, text: "TREASURY-02a (x) must not exceed the Net Change Limit" },
+        { id: "HARDFORK-01", section: "app-1-s4-guardrails", checkable: false, startLine: 3, text: "HARDFORK-01 (x) hard fork text" },
+      ],
+    };
+    const doc = { format: "none" } as Parameters<typeof buildPrompt>[1]["document"];
+    const treasury = buildPrompt("s", { facts: { ...base, type: "TreasuryWithdrawals" }, constitution: split, document: doc, conflictOfInterestPolicy: "" }).user;
+    expect(treasury).toContain("TREASURY-02a (x) must not exceed the Net Change Limit");
+    expect(treasury).not.toContain("PARAM-02a (y) parameter text");
+    expect(treasury).not.toContain("HARDFORK-01 (x) hard fork text");
+    expect(guardrailsFor(split, "ParameterChange").map((g) => g.id)).toEqual(["PARAM-02a"]);
+    const info = buildPrompt("s", { facts: { ...base, type: "InfoAction" }, constitution: split, document: doc, conflictOfInterestPolicy: "" }).user;
+    expect(info).toContain("(no guardrails of this Constitution apply specifically to a InfoAction)");
+  });
+
+  it("finds the TREASURY guardrails in the real Constitution's section ids", async () => {
+    const split = await constitution();
+    // The excerpt has PARAM-02a under app-1-s2's GUARDRAILS heading.
+    expect(guardrailsFor(split, "ParameterChange").map((g) => g.id)).toContain("PARAM-02a");
+    expect(guardrailsFor(split, "TreasuryWithdrawals").map((g) => g.id)).not.toContain("PARAM-02a");
+  });
+});
+
+describe("govtool.md", () => {
+  it("shows the proposer's title and the approximate deadline when known, and says unknown otherwise", async () => {
+    const p = await fixtureProposal(0);
+    const facts = buildFacts(p, { key: "k", proposalId: p.proposal_id, checkedAt: "", anchorUrl: null, anchorHash: null, anchor: { status: "verified", digest: "", bytes: 1 } });
+    const record = { analysis: goodAnalysis() } as unknown as Parameters<typeof renderGovtool>[0];
+    const md = renderGovtool(record, facts, "https://x", { title: "Mesh | <b>SDK</b>", deadline: "2026-12-25T21:44:51.000Z" });
+    // Untrusted text cannot break the table or inject markup.
+    expect(md.split("\n")[0]).toMatch(/^# Vote on GovTool · InfoAction · Mesh\s+b SDK\s+\/b$/);
+    expect(md).not.toContain("Mesh |");
+    expect(md).not.toContain("<b>");
+    expect(md).toContain("(~2026-12-25, approximate; GovTool rules)");
+    const bare = renderGovtool(record, facts, "https://x");
+    expect(bare).toContain("| Title | unknown |");
+    expect(bare).toContain("gov watch` gives the approximate date");
+  });
+});
+
+describe("the bilingual rationale", () => {
+  it("must fit GovTool's field and be a translation, not a copy", () => {
+    expect(checkRationale(goodAnalysis())).toEqual([]);
+    const long = { ...goodAnalysis(), rationale: { en: "a".repeat(5000), es: "b".repeat(RATIONALE_MAX_CHARS - 4999) } };
+    expect(checkRationale(long)[0]).toMatch(/must be at most 9000/);
+    const copy = { ...goodAnalysis(), rationale: { en: "We vote No.", es: "We vote No." } };
+    expect(checkRationale(copy)[0]).toMatch(/Spanish version/);
+    // At the limit, the pasted text still fits GovTool's 10000 characters with the vote line and footer.
+    const max = { ...goodAnalysis(), rationale: { en: "a".repeat(4500), es: "b".repeat(4500) } };
+    expect(checkRationale(max)).toEqual([]);
+    expect(rationaleText(max, "https://github.com/AdaSouls/cardano-governance/blob/main/votes/" + "f".repeat(64) + "-0/analysis.md").length).toBeLessThanOrEqual(GOVTOOL_MAX_CHARS);
+  });
+
+  it("checks amounts in the Spanish text too, in Spanish formats", async () => {
+    const facts = buildFacts(await fixtureProposal(1), { key: "k", proposalId: "p", checkedAt: "", anchorUrl: null, anchorHash: null, anchor: { status: "none" } });
+    const withEs = (es: string) => ({ ...goodAnalysis(), rationale: { en: goodAnalysis().rationale.en, es } });
+    expect(checkFigures(withEs("Un retiro de 1000000 ADA."), facts)).toEqual([]);
+    expect(checkFigures(withEs("Un retiro de 1.000.000 ADA."), facts)).toEqual([]);
+    expect(checkFigures(withEs("Más 2.500.000 ADA el segundo año."), facts).some((p) => p.includes("2.500.000"))).toBe(true);
+    expect(checkFigures(withEs("Más 2,5 millones el segundo año."), facts).some((p) => p.includes("2,5 millones"))).toBe(true);
+  });
+
+  it("validateAnalysis rejects a rationale that does not fit, naming the gate", async () => {
+    const facts = buildFacts(await fixtureProposal(1), { key: "k", proposalId: "p", checkedAt: "", anchorUrl: null, anchorHash: null, anchor: { status: "none" } });
+    const c = await constitution();
+    try {
+      validateAnalysis({ ...goodAnalysis(), rationale: { en: "a".repeat(9000), es: "b" } }, facts, c);
+      expect.unreachable();
+    } catch (err) {
+      expect((err as AnalysisRejected).check).toBe("rationale");
+    }
+    expect(() => validateAnalysis({ ...goodAnalysis(), rationale: { en: "x" } }, facts, c)).toThrow(/rationale/);
+  });
+
+  it("the prompt carries the DRep's earlier votes, or says they are not available", async () => {
+    const p = await fixtureProposal(1);
+    const facts = buildFacts(p, { key: "k", proposalId: p.proposal_id, checkedAt: "", anchorUrl: null, anchorHash: null, anchor: { status: "none" } });
+    const document = describeProposalDocument(undefined);
+    const base = { facts, constitution: await constitution(), document, conflictOfInterestPolicy: "" };
+    const vote = { proposalId: "gov_action1earlier", key: "k2", type: "TreasuryWithdrawals", vote: "No" as const, votedAt: "2026-06-01T00:00:00.000Z", voteTxHash: "c".repeat(64), rationaleUrl: null };
+    expect(buildPrompt("s", { ...base, pastVotes: [vote] }).user).toContain("2026-06-01  No       gov_action1earlier");
+    expect(buildPrompt("s", { ...base, pastVotes: [] }).user).toContain("(no earlier votes on actions of this type)");
+    expect(buildPrompt("s", base).user).toContain("(not available: no DRep id configured)");
+    const system = await loadSystemPrompt(promptsDir);
+    expect(system).toContain("DREP_VOTE_HISTORY");
+    expect(system).toContain('"es": "the same rationale, in Spanish"');
+  });
+});
+
 describe("gov analyse end to end (model simulated)", () => {
   let dataDir: string;
   beforeEach(async () => {
@@ -221,7 +324,15 @@ describe("gov analyse end to end (model simulated)", () => {
   it("writes analysis.json, analysis.md and a rationale draft when the checks pass", async () => {
     const { actions, constitutions, key } = await prepare();
     const completer = fake(goodAnalysis);
+    const drepHistory: DrepHistory = {
+      drepId: "drep1fixture",
+      fetchedAt: "2026-11-04T00:00:00.000Z",
+      source: "/drep_votes?_drep_id=drep1fixture",
+      digest: "e".repeat(64),
+      votes: [{ proposalId: "gov_action1earlier", key: "k2", type: "TreasuryWithdrawals", vote: "No", votedAt: "2026-06-01T00:00:00.000Z", voteTxHash: "c".repeat(64), rationaleUrl: null }],
+    };
     const r = await analyseAction(key, actions, constitutions, {
+      drepHistory,
       provenance: { agent: "alma:main:agent:test", almaVersion: "a".repeat(64) }, system: await loadSystemPrompt(promptsDir),
       completer,
       conflictOfInterestPolicy: "AdaSouls, SOULS",
@@ -229,7 +340,9 @@ describe("gov analyse end to end (model simulated)", () => {
     });
     expect(r.record.model).toBe("fake-model");
     expect(r.record).toMatchObject({ agent: "alma:main:agent:test", almaVersion: "a".repeat(64) });
-    expect(r.record.sources.map((s) => s.name)).toEqual(["koios", "anchor", "constitution"]);
+    expect(r.record.sources.map((s) => s.name)).toEqual(["koios", "anchor", "constitution", "koios"]);
+    expect(r.record.sources[3]).toEqual({ name: "koios", ref: "/drep_votes?_drep_id=drep1fixture", digest: "e".repeat(64) });
+    expect(completer.prompts[0]).toContain("gov_action1earlier");
     for (const s of r.record.sources) expect(s.digest).toMatch(/^[0-9a-f]{64}$/);
     expect(r.record.sources[2].digest).toBe(r.record.constitutionHash);
     expect(r.record.constitutionHash).toMatch(/^[0-9a-f]{64}$/);
@@ -241,8 +354,15 @@ describe("gov analyse end to end (model simulated)", () => {
     expect(md).toContain("This is an analysis, not a vote");
     expect(md).toContain("| requested withdrawal | 1000000 ADA | `FACTS.withdrawals[0].ada` |");
     const rationale = JSON.parse(await readFile(r.files.rationale, "utf8")) as { body: { comment: string; references: { uri: string }[] } };
-    expect(rationale.body.comment.startsWith("VOTE: No (draft")).toBe(true);
+    expect(rationale.body.comment.startsWith("VOTE: No\n")).toBe(true);
+    expect(rationale.body.comment).toContain("We vote No.");
+    expect(rationale.body.comment).toContain("Votamos No.");
     expect(rationale.body.references[0].uri).toContain(`votes/${key}/analysis.md`);
+    const govtool = await readFile(r.files.govtool, "utf8");
+    expect(govtool).toContain("Proposed vote | **No**");
+    expect(govtool).toContain("**Anchor mismatch**");
+    expect(govtool).toContain(rationale.body.comment);
+    expect(govtool).toContain(`review ${key} --vote`);
   });
 
   it("writes nothing when the model keeps inventing a figure", async () => {

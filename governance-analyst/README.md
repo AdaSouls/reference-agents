@@ -12,10 +12,11 @@ Its outputs go to that repository's `votes/`; its code lives here.
 
 | Step | Command | Status |
 |---|---|---|
+| 0. Watch: actions new since the last run and those whose voting window closes within 7 days, with whether the DRep voted; exit 5 when something needs attention | `gov watch [--days N] [--json]` | **done** |
 | 1. Ingest: list open actions on mainnet via Koios, download each anchor, check blake2b-256 against the on-chain hash, store everything under `data/actions/<tx>-<ix>/` | `gov ingest` | **done** (G1.1) |
 | 2. Constitution: the one in force (latest enacted `NewConstitution` action), bytes verified against its on-chain anchor hash, split into sections and guardrails with stable ids (`art-2-sec-7`, `app-1-s2-1`, `PARAM-03a`) | `gov constitution` | **done** (G1.2) |
-| 3. Analysis: one model call over verified facts, the Constitution in force and the proposer's document quoted as data; structured JSON checked before anything is written (every figure cites a `FACTS` path and matches it; every Constitution id exists), then `analysis.md` and a draft CIP-100 rationale | `gov analyse <tx>-<ix>` | **done** (G1.3) |
-| 4. Review: record the human's Yes / No / Abstain and reason (who may decide comes from `escalation.yaml`), write the final CIP-100 rationale from the draft, compute its anchor hash like `cardano-cli hash anchor-data --file-text` (blake2b-256 of the bytes), and sign analysis and decision with the agent's ALMA key (`.alma/issuer.key`, from `alma connect`) | `gov review <tx>-<ix> --vote … --reason …` | **done** (G1.4) |
+| 3. Analysis: one model call (Claude Opus 5.5) over verified facts, the Constitution in force, the DRep's earlier votes on the same type and the proposer's document quoted as data; structured JSON checked before anything is written (every figure cites a `FACTS` path and matches it, in English and Spanish; every Constitution id exists; the rationale fits GovTool), then `analysis.md`, a draft CIP-100 rationale and `govtool.md` (proposed vote + EN/ES rationale ready to paste) | `gov analyse <tx>-<ix>` | **done** (G1.3) |
+| 4. Review: record the human's Yes / No / Abstain and reason; after voting on GovTool, `--anchor-url ipfs://…` records the file GovTool published (downloaded, hashed here, exact bytes kept) (who may decide comes from `escalation.yaml`), write the final CIP-100 rationale from the draft, compute its anchor hash like `cardano-cli hash anchor-data --file-text` (blake2b-256 of the bytes), and sign analysis and decision with the agent's ALMA key (`.alma/issuer.key`, from `alma connect`) | `gov review <tx>-<ix> --vote … --reason … [--anchor-url …]` | **done** (G1.4) |
 | 5. Publish: copy decided actions into `cardano-governance/votes/<tx>-<ix>/` and regenerate `votes/README.md`; after you commit, `gov anchor` gives the immutable raw URL at that sha and re-checks the hash of what is actually served | `gov publish`, `gov anchor <tx>-<ix> --commit <sha> --check` | **done** (G1.5, files); events to the explorer wait for `alma-attestation/1` |
 
 ## What it never does
@@ -33,14 +34,18 @@ Its outputs go to that repository's `votes/`; its code lives here.
 ```bash
 npm install
 cp .env.example .env         # the public Koios endpoint needs no key
-npm start -- ingest          # open actions; add --all for closed ones too
+npm start -- watch           # what is new, what expires within 7 days; exit 5 = something needs attention
+npm start -- ingest          # open actions (+ the DRep's votes with DREP_ID); add --all for closed ones too
                              # honours HTTPS_PROXY; set NODE_EXTRA_CA_CERTS behind a TLS-inspecting proxy
 npm start -- constitution   # the Constitution in force; IPFS_GATEWAY and CONSTITUTION_MIRRORS in .env
 npx @adasouls/alma-cli connect --agent governance-analyst --org alma:main:org:adasouls -y
-                             # once per deployment: identity, delegation of alma.yaml, issuer.key in .alma/
+                             # once per deployment: identity and issuer.key in .alma/
+npx @adasouls/alma-cli delegate --capabilities analyze,attest
+                             # once: the principal delegates alma.yaml's capabilities (connect 0.1.3 does not)
 npm start -- whoami          # ALMA id, principal, delegation, almaVersion, kid
 npm start -- analyse <tx>-<ix>   # needs ANTHROPIC_API_KEY; exit 3 = the model's answer failed a check, nothing written
 npm start -- review <tx>-<ix> --vote No --reason "why"   # writes rationale.jsonld, decision.json, *.sig.json
+npm start -- review <tx>-<ix> --vote No --reason "why" --anchor-url ipfs://<cid>   # after voting on GovTool
 npm start -- publish                      # into $GOVERNANCE_DIR/votes/; then git commit there
 npm start -- anchor <tx>-<ix> --commit <sha> --check   # --anchor-url and --anchor-data-hash for the vote
 npm start -- list
@@ -61,6 +66,51 @@ unavailable c0de…-1  ParameterChange      HTTP 404
 A mismatch keeps the bytes the proposer actually served (`anchor.bin`) next
 to the verdict (`check.json`): a reviewer can see what was there.
 
+## Use it from Claude Code
+
+`.claude/agents/governance.md` at the root of this repository is a Claude
+Code agent (Opus) that runs this analyst for you. It tells you what is
+new or expiring, prepares one action, and records a vote you already
+cast. It reads the governance kit (`cardano-governance`: policies, DRep
+metadata, past votes) and never votes.
+
+Restrictions come in two layers:
+
+- For every session in this repository, the development session included
+  (`.claude/settings.json` and `.claude/hooks/repo-guard.sh`): no
+  `cardano-cli`, no signing or submitting scripts, no `git commit` or
+  `git push` (only Matías commits), no reading `.env`, `.alma/` or key
+  files. The deny rules catch the plain form of a command; the hook also
+  catches variants such as `git -C . push` or `env git commit`, and
+  blocks when it cannot run its checks.
+- For this agent only (its frontmatter and
+  `.claude/hooks/governance-guard.sh`): tools limited to Bash, Read,
+  Grep and Glob; git only to read; no network tools, no package installs,
+  no file writes or interpreters. It acts through `npm start -- …`.
+
+Neither layer is a sandbox. Hooks in this repository run only after you
+accept the folder's trust dialog.
+
+Once per machine: `npm install`, `cp .env.example .env` and set
+`ANTHROPIC_API_KEY` and `DREP_ID`, then `alma connect` and `alma delegate`
+(see Run). After that, start the agent from the root of this repository
+with `claude --agent governance` (plain `claude` is the development
+session) and ask:
+
+- "¿Qué hay para votar?" runs `gov watch`.
+- "Analizá gov_action1…" (or a `<tx>#<ix>`, or a gov.tools link) runs
+  ingest, constitution if needed, and analyse. It answers with the
+  analysis, the proposed vote, and the EN/ES rationale to paste into
+  GovTool.
+- "Voté No en <action>, GovTool lo subió a ipfs://…, porque …" runs
+  `gov review --anchor-url` and `gov publish`. You commit.
+
+The flow on GovTool: open the action with the DRep wallet (Ledger), paste
+the text from `govtool.md`, let GovTool pin it to IPFS, sign. The anchor
+on chain is GovTool's file; `gov review --anchor-url` downloads it, hashes
+it itself and keeps its exact bytes in `votes/<tx>-<ix>/rationale.jsonld`,
+so the record still holds if GovTool stops pinning it.
+
 ## Layout
 
 ```
@@ -78,6 +128,9 @@ src/anchor.ts             fetch + blake2b-256 verify, size and time limits
 src/store.ts              data/actions/<tx>-<ix>/{onchain.json, anchor.bin, check.json}
                           data/constitution/<hash>/{constitution.md, sections.json, source.json}
 src/ingest.ts             the G1.1 pipeline
+src/drep.ts               the DRep's voting record (Koios /drep_votes), data/drep/votes.json
+src/watch.ts              gov watch: new and expiring actions, data/watch.json remembers what was seen
+src/govtool.ts            govtool.md: the page to vote with on GovTool
 src/constitution.ts       which Constitution is in force; the splitter (sections + guardrails)
 src/constitution-sync.ts  gov constitution: fetch via anchor or mirrors, verify, store
 src/facts.ts              the verified facts the model may cite; lovelace -> ADA exactly; CIP-108 fields
@@ -87,7 +140,7 @@ src/model.ts              the one place the model is called (Anthropic SDK; inje
 src/review.ts             gov review: decision.json, final rationale + anchor hash, signatures
 src/signing.ts            analysis key (PKCS#8), alma-core issuer-signature shape, verifyRecord
 src/publish.ts            gov publish (votes/ + README index), gov anchor (immutable URL + hash check), gov hash
-prompts/analyse.v1.md     the system prompt, versioned
+prompts/analyse.v3.md     the system prompt, versioned (v1, v2 kept for older analyses)
 src/cli.ts                gov ingest | list
 test/                     fixtures recorded; nothing touches the network
 ```
@@ -95,7 +148,7 @@ test/                     fixtures recorded; nothing touches the network
 ## Tests
 
 ```bash
-npm test      # 28 tests, offline (the model is simulated)
+npm test      # offline (the model is simulated)
 CONSTITUTION_FILE=path/to/cardano-constitution-2.txt npm test   # also gate 2: full text hashes to the on-chain anchor
 npm run lint
 ```
@@ -111,7 +164,14 @@ the suggested vote with a confidence, marked *declared, not decided*;
 conflict of interest; and a table of every figure used with the `FACTS`
 path it came from. `analysis.json` holds the same plus the digests of the
 inputs, the prompt version and the model. `rationale.draft.jsonld` is the
-CIP-100 draft the human edits in review.
+CIP-100 draft the human edits in review. `govtool.md` is the page to vote
+with: the proposed vote, what to check first (anchor, conflict of
+interest, open questions), and one text block to paste into GovTool's
+"Provide context about your vote" (one field, 10000 characters at most;
+GovTool turns it into the CIP-100 `body.comment` and pins it to IPFS).
+The text argues the suggested vote in English and then in Spanish. If the
+human decides otherwise, `gov review` refuses to publish that draft and
+asks for their own text.
 
 After `gov review`: `rationale.jsonld` (final, what gets anchored),
 `decision.json` (vote, reason, whether it agrees with the analysis, the
@@ -134,6 +194,11 @@ first five analyses cold) is a process, not code.
 
 ## Known gaps
 
+- `gov review --anchor-url` does not yet check that the DRep's on-chain
+  vote points at that same URL and hash (Koios `/drep_votes` has
+  `meta_url`/`meta_hash`; the vote may not be indexed yet when you run it).
+- Expiry dates in `gov watch` are the end of the expiration epoch computed
+  from the tip; GovTool's date is the one to trust when they differ.
 - One indexer (Koios). `security.md` names cross-checking against a second
   provider as the mitigation for a lying indexer; not built.
 - `ipfs://` anchors go through `IPFS_GATEWAY` (default in `.env.example`:

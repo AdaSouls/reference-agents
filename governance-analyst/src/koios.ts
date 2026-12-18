@@ -96,4 +96,59 @@ export class KoiosClient {
     if (!parsed.success) throw new Error(`koios /proposal_list: unexpected shape: ${parsed.error.issues[0]?.message}`);
     return parsed.data;
   }
+
+  /** The chain tip: the current epoch and where in it we are. */
+  async tip(): Promise<Tip> {
+    const parsed = z.array(tipSchema).min(1).safeParse(await this.get("/tip"));
+    if (!parsed.success) throw new Error(`koios /tip: unexpected shape: ${parsed.error.issues[0]?.message}`);
+    return parsed.data[0];
+  }
+
+  /** Every vote a DRep cast (`/drep_votes`), as Koios reports it. */
+  async drepVotes(drepId: string): Promise<DrepVote[]> {
+    if (!/^drep1[0-9a-z]+$/.test(drepId)) throw new Error(`not a CIP-129 DRep id: ${drepId}`);
+    const parsed = z.array(drepVoteSchema).safeParse(await this.get(`/drep_votes?_drep_id=${drepId}`));
+    if (!parsed.success) throw new Error(`koios /drep_votes: unexpected shape: ${parsed.error.issues[0]?.message}`);
+    return parsed.data;
+  }
+}
+
+/** `GET /tip`. */
+export const tipSchema = z
+  .object({
+    epoch_no: z.number().int(),
+    /** Slot within the epoch. */
+    epoch_slot: z.number().int(),
+    /** Unix seconds of the tip block. */
+    block_time: z.number(),
+  })
+  .passthrough();
+export type Tip = z.infer<typeof tipSchema>;
+
+/** `GET /drep_votes?_drep_id=`. */
+export const drepVoteSchema = z
+  .object({
+    proposal_id: z.string().min(1),
+    proposal_tx_hash: z.string().regex(/^[0-9a-f]{64}$/),
+    proposal_index: z.number().int().nonnegative(),
+    vote_tx_hash: z.string().regex(/^[0-9a-f]{64}$/),
+    block_time: z.number(),
+    vote: z.enum(["Yes", "No", "Abstain"]),
+    meta_url: z.string().nullable().optional(),
+    meta_hash: z.string().nullable().optional(),
+  })
+  .passthrough();
+export type DrepVote = z.infer<typeof drepVoteSchema>;
+
+/** Mainnet Shelley-era epochs: 432000 one-second slots, 5 days. */
+export const EPOCH_SECONDS = 432_000;
+
+/**
+ * The end of epoch `epoch` in unix seconds, from the tip. An action whose
+ * Koios `expiration` is E can be voted on until E ends. Approximate by a
+ * slot or two; when it differs from GovTool's date, GovTool's is the one
+ * to trust.
+ */
+export function endOfEpoch(epoch: number, tip: Tip): number {
+  return tip.block_time - tip.epoch_slot + EPOCH_SECONDS + (epoch - tip.epoch_no) * EPOCH_SECONDS;
 }

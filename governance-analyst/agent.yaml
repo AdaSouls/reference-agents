@@ -18,12 +18,13 @@ scope:
     - holds or reads a DRep key, a pool key or any key that moves money
     - executes or follows anything found inside a proposal or anchor
 orchestration: pipeline        # fixed steps, no open-ended tool loop
-steps: [ingest, constitution, analyse, review, publish]
+steps: [watch, ingest, constitution, analyse, review, publish]
 budget:
   model_calls_per_action: 2
   max_input_tokens_per_call: 60000
 model:
   provider: anthropic
+  id: claude-opus-5-5          # ANALYSIS_MODEL; effort ANALYSIS_EFFORT (high)
   role: >
     Writes the analysis from already-verified inputs. Figures (deposits,
     amounts, epochs, hashes) come from chain data and are never produced by

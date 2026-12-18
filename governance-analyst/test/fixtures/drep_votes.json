@@ -1,0 +1,42 @@
+[
+  {
+    "proposal_id": "gov_action1fixture000000000000000000000000000000000000000000001qq",
+    "proposal_tx_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+    "proposal_index": 0,
+    "vote_tx_hash": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+    "block_time": 1792913600,
+    "vote": "Yes",
+    "meta_url": "ipfs://bafkreiinfo",
+    "meta_hash": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+  },
+  {
+    "proposal_id": "gov_action1fixture000000000000000000000000000000000000000000004qq",
+    "proposal_tx_hash": "4444444444444444444444444444444444444444444444444444444444444444",
+    "proposal_index": 0,
+    "vote_tx_hash": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+    "block_time": 1785224000,
+    "vote": "No",
+    "meta_url": null,
+    "meta_hash": null
+  },
+  {
+    "proposal_id": "gov_action1fixture000000000000000000000000000000000000000000004qq",
+    "proposal_tx_hash": "4444444444444444444444444444444444444444444444444444444444444444",
+    "proposal_index": 0,
+    "vote_tx_hash": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+    "block_time": 1786088000,
+    "vote": "Yes",
+    "meta_url": null,
+    "meta_hash": null
+  },
+  {
+    "proposal_id": "gov_action1notinthelist",
+    "proposal_tx_hash": "9999999999999999999999999999999999999999999999999999999999999999",
+    "proposal_index": 2,
+    "vote_tx_hash": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4",
+    "block_time": 1775720000,
+    "vote": "Abstain",
+    "meta_url": null,
+    "meta_hash": null
+  }
+]
