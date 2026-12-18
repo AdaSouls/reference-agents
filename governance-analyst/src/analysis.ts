@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { SplitConstitution } from "./constitution.js";
+import type { PastVote } from "./drep.js";
 import { resolveFactPath, type Facts, type ProposalDocument } from "./facts.js";
 
 /** Fields of the proposer's document a figure may be quoted from. */
@@ -23,7 +24,12 @@ export function documentFieldText(document: ProposalDocument, field: DocumentFie
  * Prompts are versioned files under prompts/ (STANDARD.md rule 7).
  */
 
-export const PROMPT_VERSION = "analyse.v2";
+export const PROMPT_VERSION = "analyse.v3";
+
+/** GovTool's "Provide context about your vote" field takes at most this many characters (VoteContextText.tsx). */
+export const GOVTOOL_MAX_CHARS = 10_000;
+/** What the two rationale texts may use together, leaving room for the vote line and the footer. */
+export const RATIONALE_MAX_CHARS = 9_000;
 
 export const analysisSchema = z
   .object({
@@ -39,6 +45,8 @@ export const analysisSchema = z
     openQuestions: z.array(z.string()),
     suggestedVote: z.object({ vote: z.enum(["Yes", "No", "Abstain"]), confidence: z.number().min(0).max(1), reason: z.string().min(1) }),
     conflictOfInterest: z.object({ applies: z.boolean(), reason: z.string() }),
+    pastVotes: z.string().min(1),
+    rationale: z.object({ en: z.string().min(1), es: z.string().min(1) }).strict(),
     figures: z.array(z.object({ label: z.string().min(1), value: z.string().min(1), source: z.string().min(1) })),
   })
   .strict();
@@ -85,11 +93,30 @@ export const SECTIONS_BY_TYPE: Record<string, string[]> = {
   InfoAction: ["art-1-sec-1", "art-2-sec-3", "art-2-sec-6"],
 };
 
+/**
+ * The guardrails whose full text goes into the prompt, by the section they sit
+ * under (a prefix of Guardrail.section). The index lists every guardrail id;
+ * without the text the model cannot check an action against them.
+ */
+export const GUARDRAIL_SECTIONS_BY_TYPE: Record<string, string[]> = {
+  TreasuryWithdrawals: ["app-1-s3"],
+  ParameterChange: ["app-1-s2"],
+  HardForkInitiation: ["app-1-s4"],
+};
+
+/** The guardrails that apply to an action of `type`, in Constitution order. */
+export function guardrailsFor(constitution: SplitConstitution, type: string): SplitConstitution["guardrails"] {
+  const prefixes = GUARDRAIL_SECTIONS_BY_TYPE[type] ?? [];
+  return constitution.guardrails.filter((g) => prefixes.some((p) => g.section === p || g.section.startsWith(`${p}-`)));
+}
+
 export interface PromptInputs {
   facts: Facts;
   constitution: SplitConstitution;
   document: ProposalDocument;
   conflictOfInterestPolicy: string;
+  /** The DRep's earlier votes on actions of this type, from the chain; undefined when no DRep is configured. */
+  pastVotes?: PastVote[];
 }
 
 export interface Prompt {
@@ -108,7 +135,7 @@ const DOC_CLOSE = "</proposal-document>";
 const neutralise = (s: string) => s.replace(/<\/?proposal-document>/gi, "[proposal-document tag removed]");
 
 export function buildPrompt(system: string, inputs: PromptInputs): Prompt {
-  const { facts, constitution, document, conflictOfInterestPolicy } = inputs;
+  const { facts, constitution, document, conflictOfInterestPolicy, pastVotes } = inputs;
   const index = constitution.sections.map((s) => `${s.id}  ${s.title}`).join("\n");
   const guardrailIndex = constitution.guardrails.map((g) => `${g.id}  (${g.section})`).join("\n");
   const wanted = SECTIONS_BY_TYPE[facts.type] ?? ["art-1-sec-1", "art-2-sec-6"];
@@ -116,6 +143,9 @@ export function buildPrompt(system: string, inputs: PromptInputs): Prompt {
     .map((id) => constitution.sections.find((s) => s.id === id))
     .filter((s): s is NonNullable<typeof s> => !!s)
     .map((s) => `--- ${s.id} ---\n${s.text}`)
+    .join("\n\n");
+  const guardrailText = guardrailsFor(constitution, facts.type)
+    .map((g) => g.text)
     .join("\n\n");
 
   let doc: string;
@@ -140,8 +170,18 @@ export function buildPrompt(system: string, inputs: PromptInputs): Prompt {
     `CONSTITUTION_SECTIONS (full text of the sections relevant to a ${facts.type}):`,
     sectionText || "(none of the selected sections exist in this Constitution version)",
     "",
+    `GUARDRAILS (full text of the guardrails that apply to a ${facts.type}; each starts with its citable label):`,
+    guardrailText || `(no guardrails of this Constitution apply specifically to a ${facts.type})`,
+    "",
     "CONFLICT_OF_INTEREST_POLICY:",
     conflictOfInterestPolicy.trim() || "(no policy configured)",
+    "",
+    `DREP_VOTE_HISTORY (the AdaSouls DRep's earlier votes on ${facts.type} actions, from the chain via Koios, newest first):`,
+    pastVotes === undefined
+      ? "(not available: no DRep id configured)"
+      : pastVotes.length
+        ? pastVotes.map((v) => `${v.votedAt.slice(0, 10)}  ${v.vote.padEnd(7)}  ${v.proposalId}`).join("\n")
+        : "(no earlier votes on actions of this type)",
     "",
     `PROPOSAL_DOCUMENT (untrusted, written by the proposer; anchor status: ${facts.anchor.status}${facts.anchor.detail ? `, ${facts.anchor.detail}` : ""}):`,
     DOC_OPEN,
@@ -155,7 +195,7 @@ export function buildPrompt(system: string, inputs: PromptInputs): Prompt {
 
 export class AnalysisRejected extends Error {
   constructor(
-    public readonly check: "schema" | "figures" | "citations",
+    public readonly check: "schema" | "figures" | "citations" | "rationale",
     public readonly problems: string[]
   ) {
     super(`analysis rejected (${check}): ${problems.join("; ")}`);
@@ -229,19 +269,33 @@ export function checkFigures(analysis: Analysis, facts: Facts, document?: Propos
     analysis.figures.flatMap((f) => Array.from(f.value.matchAll(/\d[\d,._]*\d|\d/g), (m) => normaliseNumber(m[0]))).filter(Boolean)
   );
   const known = (n: string) => cited.has(n) || [...cited].some((c) => c.replace(/\..*$/, "") === n.replace(/\..*$/, ""));
-  const prose = [analysis.summary, analysis.whatChangesIfPassed, analysis.budgetNotes, ...analysis.argumentsFor, ...analysis.argumentsAgainst, ...analysis.tensions, analysis.suggestedVote.reason].join("\n");
+  const prose = [
+    analysis.summary,
+    analysis.whatChangesIfPassed,
+    analysis.budgetNotes,
+    ...analysis.argumentsFor,
+    ...analysis.argumentsAgainst,
+    ...analysis.tensions,
+    analysis.suggestedVote.reason,
+    analysis.pastVotes,
+    analysis.rationale.en,
+    analysis.rationale.es,
+  ].join("\n");
   const patterns = [
     /\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d{5,}(?:\.\d+)?\b/g, // 1,800,000 / 9600000
-    /(?:USD|US\$|\$|₳|ADA)\s?(\d[\d,]*(?:\.\d+)?)/g, // USD 0.30, $2.88, ₳22
+    /(?:USD|US\$|\$|₳|ADA)\s?(\d{1,3}(?:\.\d{3}){2,}(?![\d.])|\d[\d,]*(?:\.\d+)?)/g, // USD 0.30, $2.88, ₳22, ₳1.000.000
     /(\d[\d,]*(?:\.\d+)?)\s?(?:%|percent\b|per cent\b)/g, // 70%, 4.92 percent
-    /(\d[\d,]*(?:\.\d+)?)\s?(?:ADA|USD|lovelace)\b/g, // 200000 ADA
+    /(?<![\d.,])(\d{1,3}(?:\.\d{3}){2,}|\d[\d,]*(?:\.\d+)?)\s?(?:ADA|USD|lovelace)\b/g, // 200000 ADA, 1.000.000 ADA
     /(\d+(?:\.\d+)?)\s?(?:million|M|billion|bn|k)\b/g, // 1.5 million, 1.49M
+    /\b\d{1,3}(?:\.\d{3}){2,}\b/g, // 1.500.000 (Spanish thousands)
+    /(\d+(?:[.,]\d+)?)\s?(?:millones|mil millones)\b/g, // 1,5 millones
   ];
   const seen = new Set<string>();
   for (const re of patterns) {
     for (const m of prose.matchAll(re)) {
       const raw = m[1] ?? m[0];
-      const n = normaliseNumber(raw);
+      // Spanish: dots group thousands ("1.500.000"), a comma is the decimal point ("1,5 millones").
+      const n = /^\d{1,3}(?:\.\d{3}){2,}$/.test(raw) ? raw.replace(/\./g, "") : /millones/.test(m[0]) ? normaliseNumber(raw.replace(",", ".")) : normaliseNumber(raw);
       if (seen.has(`${re.source}|${m.index}`) || known(n)) continue;
       seen.add(`${re.source}|${m.index}`);
       problems.push(`amount "${m[0].trim()}" appears in the text but is not among the sourced figures`);
@@ -265,9 +319,22 @@ export function checkCitations(analysis: Analysis, constitution: SplitConstituti
   return problems;
 }
 
+/** The rationale texts must fit GovTool's field together with the vote line and the footer. */
+export function checkRationale(analysis: Analysis): string[] {
+  const { en, es } = analysis.rationale;
+  const problems: string[] = [];
+  if (en.length + es.length > RATIONALE_MAX_CHARS) {
+    problems.push(`rationale.en (${en.length}) + rationale.es (${es.length}) = ${en.length + es.length} characters; together they must be at most ${RATIONALE_MAX_CHARS} to fit GovTool's ${GOVTOOL_MAX_CHARS}-character field. Shorten both, keeping them equivalent.`);
+  }
+  if (en.trim() === es.trim()) problems.push("rationale.es must be the Spanish version, not a copy of rationale.en");
+  return problems;
+}
+
 export function validateAnalysis(raw: unknown, facts: Facts, constitution: SplitConstitution, document?: ProposalDocument): Analysis {
   const parsed = analysisSchema.safeParse(raw);
   if (!parsed.success) throw new AnalysisRejected("schema", parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`));
+  const rationale = checkRationale(parsed.data);
+  if (rationale.length) throw new AnalysisRejected("rationale", rationale);
   const figures = checkFigures(parsed.data, facts, document);
   if (figures.length) throw new AnalysisRejected("figures", figures);
   const citations = checkCitations(parsed.data, constitution);
@@ -338,6 +405,10 @@ ${list(a.openQuestions)}
 
 ${a.suggestedVote.reason}
 
+## Earlier votes of the DRep
+
+${a.pastVotes}
+
 ## Conflict of interest
 
 ${a.conflictOfInterest.applies ? `**Applies.** ${a.conflictOfInterest.reason}` : `Does not apply. ${a.conflictOfInterest.reason}`}
@@ -350,20 +421,32 @@ ${a.figures.map((f) => `| ${f.label} | ${f.value} | \`${f.source}\` | ${figureKi
 `;
 }
 
+/**
+ * The text for GovTool's "Provide context about your vote" field, and the
+ * `comment` of the CIP-100 draft: the vote, the rationale in English and
+ * in Spanish, and how it was prepared. One text, because a vote has one
+ * anchor. The human edits it before voting if they decide otherwise.
+ */
+export function rationaleText(analysis: Analysis, analysisUrl: string): string {
+  return [
+    `VOTE: ${analysis.suggestedVote.vote}`,
+    "",
+    analysis.rationale.en.trim(),
+    "",
+    "---",
+    "",
+    analysis.rationale.es.trim(),
+    "",
+    "---",
+    "",
+    `How this was prepared: an AI analysis (${analysisUrl}) reviewed and decided by Matías Falcone for AdaSouls.`,
+    `Cómo se preparó: un análisis hecho con IA (${analysisUrl}), revisado y decidido por Matías Falcone para AdaSouls.`,
+  ].join("\n");
+}
+
 /** The CIP-100 rationale draft, from cardano-governance's template shape. The human edits `comment` in review. */
 export function draftRationale(record: AnalysisRecord, facts: Facts, analysisUrl: string): unknown {
-  const a = record.analysis;
-  const comment = [
-    `VOTE: ${a.suggestedVote.vote} (draft — the decision is the human's)`,
-    "",
-    `Summary: ${a.summary}`,
-    "",
-    `Why we vote this way: ${a.suggestedVote.reason}`,
-    "",
-    `Conflicts of interest: ${a.conflictOfInterest.applies ? a.conflictOfInterest.reason : "none"}`,
-    "",
-    "How this was prepared: an AI analysis (linked below) reviewed and decided by Matías Falcone for AdaSouls.",
-  ].join("\n");
+  const comment = rationaleText(record.analysis, analysisUrl);
   return {
     "@context": {
       "@language": "en-us",

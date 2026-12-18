@@ -102,11 +102,12 @@ export function loadAlma(projectDir: string, now = new Date()): AgentAlma {
   };
 }
 
-export type Command = "ingest" | "constitution" | "analyse" | "review" | "publish" | "anchor";
+export type Command = "ingest" | "watch" | "constitution" | "analyse" | "review" | "publish" | "anchor";
 
 /** What each command needs from the agent's ALMA. */
 const NEEDS: Record<Command, { capability?: string; identity: boolean }> = {
   ingest: { identity: false },
+  watch: { identity: false },
   constitution: { identity: false },
   analyse: { capability: "analyze", identity: true },
   review: { capability: "attest", identity: true },

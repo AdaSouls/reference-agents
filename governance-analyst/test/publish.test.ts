@@ -39,7 +39,7 @@ describe("gov publish / gov anchor", () => {
       async complete() {
         return JSON.stringify({
           summary: "s", whatChangesIfPassed: "w", constitutionSections: [], tensions: [], budgetNotes: "", argumentsFor: ["a"], argumentsAgainst: ["b"], openQuestions: [],
-          suggestedVote: { vote: "Abstain", confidence: 0.5, reason: "r" }, conflictOfInterest: { applies: false, reason: "" }, figures: [],
+          suggestedVote: { vote: "Abstain", confidence: 0.5, reason: "r" }, conflictOfInterest: { applies: false, reason: "" }, pastVotes: "none", rationale: { en: "We abstain.", es: "Nos abstenemos." }, figures: [],
         });
       },
     };

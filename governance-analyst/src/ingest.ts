@@ -1,4 +1,5 @@
 import { fetchAnchor, type FetchAnchorOptions } from "./anchor.js";
+import { fetchHistory, type DrepStore } from "./drep.js";
 import { actionKey, isOpen, type KoiosClient, type Proposal } from "./koios.js";
 import type { ActionCheckRecord, ActionStore } from "./store.js";
 
@@ -12,6 +13,8 @@ export interface IngestOptions {
   /** Include closed actions too (ratified / enacted / dropped / expired). Default: open only. */
   all?: boolean;
   anchor?: FetchAnchorOptions;
+  /** The DRep (DREP_ID) whose voting record to refresh and store. */
+  drep?: { id: string; store: DrepStore };
   now?: () => Date;
   log?: (line: string) => void;
 }
@@ -24,6 +27,8 @@ export interface IngestSummary {
   unavailable: number;
   none: number;
   records: ActionCheckRecord[];
+  /** Votes in the DRep's record, when a DRep was given. */
+  drepVotes?: number;
 }
 
 export async function ingestOne(
@@ -68,6 +73,12 @@ export async function ingest(koios: KoiosClient, store: ActionStore, options: In
             ? record.anchor.reason
             : "no anchor on chain";
     log(`${record.anchor.status.padEnd(11)} ${record.key}  ${p.proposal_type}  ${detail}`);
+  }
+  if (options.drep) {
+    const history = await fetchHistory(koios, options.drep.id, proposals, (options.now ?? (() => new Date()))());
+    await options.drep.store.save(history);
+    summary.drepVotes = history.votes.length;
+    log(`drep        ${options.drep.id}  ${history.votes.length} votes on record`);
   }
   return summary;
 }
