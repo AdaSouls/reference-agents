@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { SplitConstitution } from "./constitution.js";
+import { committeePrompt, committeeText, renderCommitteeTable, type CommitteeRecord } from "./committee.js";
 import type { PastVote } from "./drep.js";
 import { resolveFactPath, type Facts, type ProposalDocument } from "./facts.js";
 
@@ -24,7 +25,7 @@ export function documentFieldText(document: ProposalDocument, field: DocumentFie
  * Prompts are versioned files under prompts/ (STANDARD.md rule 7).
  */
 
-export const PROMPT_VERSION = "analyse.v3";
+export const PROMPT_VERSION = "analyse.v4";
 
 /** GovTool's "Provide context about your vote" field takes at most this many characters (VoteContextText.tsx). */
 export const GOVTOOL_MAX_CHARS = 10_000;
@@ -48,6 +49,19 @@ export const analysisSchema = z
     pastVotes: z.string().min(1),
     rationale: z.object({ en: z.string().min(1), es: z.string().min(1) }).strict(),
     figures: z.array(z.object({ label: z.string().min(1), value: z.string().min(1), source: z.string().min(1) })),
+    /** One entry per Constitutional Committee vote given in COMMITTEE_VOTES: the reasons the member gave, with the ids they rest on. */
+    committeeRationales: z
+      .array(
+        z
+          .object({
+            voter: z.string().min(1),
+            vote: z.enum(["Yes", "No", "Abstain"]),
+            reasons: z.string().min(1),
+            constitutionIds: z.array(z.string().min(1)),
+          })
+          .strict()
+      )
+      .default([]),
   })
   .strict();
 export type Analysis = z.infer<typeof analysisSchema>;
@@ -117,6 +131,8 @@ export interface PromptInputs {
   conflictOfInterestPolicy: string;
   /** The DRep's earlier votes on actions of this type, from the chain; undefined when no DRep is configured. */
   pastVotes?: PastVote[];
+  /** The Constitutional Committee's votes and verified rationales; undefined when no snapshot was taken. */
+  committee?: CommitteeRecord;
 }
 
 export interface Prompt {
@@ -135,7 +151,7 @@ const DOC_CLOSE = "</proposal-document>";
 const neutralise = (s: string) => s.replace(/<\/?proposal-document>/gi, "[proposal-document tag removed]");
 
 export function buildPrompt(system: string, inputs: PromptInputs): Prompt {
-  const { facts, constitution, document, conflictOfInterestPolicy, pastVotes } = inputs;
+  const { facts, constitution, document, conflictOfInterestPolicy, pastVotes, committee } = inputs;
   const index = constitution.sections.map((s) => `${s.id}  ${s.title}`).join("\n");
   const guardrailIndex = constitution.guardrails.map((g) => `${g.id}  (${g.section})`).join("\n");
   const wanted = SECTIONS_BY_TYPE[facts.type] ?? ["art-1-sec-1", "art-2-sec-6"];
@@ -183,6 +199,9 @@ export function buildPrompt(system: string, inputs: PromptInputs): Prompt {
         ? pastVotes.map((v) => `${v.votedAt.slice(0, 10)}  ${v.vote.padEnd(7)}  ${v.proposalId}`).join("\n")
         : "(no earlier votes on actions of this type)",
     "",
+    "COMMITTEE_VOTES (the Constitutional Committee's votes, from the chain via Koios; each member's rationale verified against its on-chain hash, then quoted as untrusted data written by that member):",
+    committeePrompt(committee),
+    "",
     `PROPOSAL_DOCUMENT (untrusted, written by the proposer; anchor status: ${facts.anchor.status}${facts.anchor.detail ? `, ${facts.anchor.detail}` : ""}):`,
     DOC_OPEN,
     doc,
@@ -195,7 +214,7 @@ export function buildPrompt(system: string, inputs: PromptInputs): Prompt {
 
 export class AnalysisRejected extends Error {
   constructor(
-    public readonly check: "schema" | "figures" | "citations" | "rationale",
+    public readonly check: "schema" | "figures" | "citations" | "rationale" | "committee",
     public readonly problems: string[]
   ) {
     super(`analysis rejected (${check}): ${problems.join("; ")}`);
@@ -218,6 +237,7 @@ const normaliseNumber = (s: string) => s.replace(/[,\s_]/g, "").replace(/\.0+$/,
 export function figureKind(source: string): "verified" | "claimed" | "unknown" {
   if (/^FACTS[.[]/.test(source)) return "verified";
   if (new RegExp(`^DOCUMENT\\.(${DOCUMENT_FIELDS.join("|")})$`).test(source.trim())) return "claimed";
+  if (/^COMMITTEE\.cc_hot1[0-9a-z]+$/.test(source.trim())) return "claimed";
   return "unknown";
 }
 
@@ -227,13 +247,21 @@ export function figureKind(source: string): "verified" | "claimed" | "unknown" {
  * number, in that field of the proposer's document: the analysis may quote
  * what the proposer wrote, and the reader sees it is the proposer's claim.
  */
-export function checkFigures(analysis: Analysis, facts: Facts, document?: ProposalDocument): string[] {
+export function checkFigures(analysis: Analysis, facts: Facts, document?: ProposalDocument, committee?: CommitteeRecord): string[] {
   const problems: string[] = [];
   for (const f of analysis.figures) {
     const kind = figureKind(f.source);
     if (kind === "claimed") {
-      const field = f.source.trim().slice("DOCUMENT.".length) as DocumentField;
-      const text = document ? documentFieldText(document, field) : undefined;
+      const src = f.source.trim();
+      // COMMITTEE.<cc_hot1…>: a figure a committee member states in its verified rationale.
+      const member = src.startsWith("COMMITTEE.") ? committee?.votes.find((v) => v.voterId === src.slice("COMMITTEE.".length)) : undefined;
+      const text = src.startsWith("COMMITTEE.")
+        ? member
+          ? committeeText(member)
+          : undefined
+        : document
+          ? documentFieldText(document, src.slice("DOCUMENT.".length) as DocumentField)
+          : undefined;
       if (text === undefined) {
         problems.push(`figure "${f.label}": ${f.source} is not in the proposal document`);
         continue;
@@ -280,6 +308,7 @@ export function checkFigures(analysis: Analysis, facts: Facts, document?: Propos
     analysis.pastVotes,
     analysis.rationale.en,
     analysis.rationale.es,
+    ...(analysis.committeeRationales ?? []).map((c) => c.reasons),
   ].join("\n");
   const patterns = [
     /\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d{5,}(?:\.\d+)?\b/g, // 1,800,000 / 9600000
@@ -330,21 +359,49 @@ export function checkRationale(analysis: Analysis): string[] {
   return problems;
 }
 
-export function validateAnalysis(raw: unknown, facts: Facts, constitution: SplitConstitution, document?: ProposalDocument): Analysis {
+/**
+ * One entry per committee vote we gave the model, with the vote the chain
+ * records; reasons only for members whose rationale verified; every id
+ * cited exists (checkCitations covers the text too).
+ */
+export function checkCommittee(analysis: Analysis, constitution: SplitConstitution, committee?: CommitteeRecord): string[] {
+  const problems: string[] = [];
+  const given = committee?.votes ?? [];
+  const ids = new Set([...constitution.sections.map((s) => s.id), ...constitution.guardrails.map((g) => g.id)]);
+  const seen = new Set<string>();
+  for (const c of analysis.committeeRationales ?? []) {
+    const v = given.find((g) => g.voterId === c.voter);
+    if (!v) {
+      problems.push(`committeeRationales: ${c.voter} is not among the COMMITTEE_VOTES given`);
+      continue;
+    }
+    if (seen.has(c.voter)) problems.push(`committeeRationales: ${c.voter} appears more than once`);
+    seen.add(c.voter);
+    if (c.vote !== v.vote) problems.push(`committeeRationales: ${c.voter} voted ${v.vote} on chain, not ${c.vote}`);
+    if (!v.rationale && c.constitutionIds.length) problems.push(`committeeRationales: ${c.voter} has no verified rationale, so no constitutionIds can be attributed to it`);
+    for (const id of c.constitutionIds) if (!ids.has(id)) problems.push(`committeeRationales: ${c.voter} cites "${id}", which does not exist in this Constitution version`);
+  }
+  for (const v of given) if (!seen.has(v.voterId)) problems.push(`committeeRationales: missing an entry for ${v.voterId} (vote ${v.vote})`);
+  return problems;
+}
+
+export function validateAnalysis(raw: unknown, facts: Facts, constitution: SplitConstitution, document?: ProposalDocument, committee?: CommitteeRecord): Analysis {
   const parsed = analysisSchema.safeParse(raw);
   if (!parsed.success) throw new AnalysisRejected("schema", parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`));
   const rationale = checkRationale(parsed.data);
   if (rationale.length) throw new AnalysisRejected("rationale", rationale);
-  const figures = checkFigures(parsed.data, facts, document);
+  const figures = checkFigures(parsed.data, facts, document, committee);
   if (figures.length) throw new AnalysisRejected("figures", figures);
   const citations = checkCitations(parsed.data, constitution);
   if (citations.length) throw new AnalysisRejected("citations", citations);
+  const cc = checkCommittee(parsed.data, constitution, committee);
+  if (cc.length) throw new AnalysisRejected("committee", cc);
   return parsed.data;
 }
 
 // ---------- rendering ----------
 
-export function renderMarkdown(record: AnalysisRecord, facts: Facts, constitution: SplitConstitution): string {
+export function renderMarkdown(record: AnalysisRecord, facts: Facts, constitution: SplitConstitution, committee?: CommitteeRecord): string {
   const a = record.analysis;
   const title = (id: string) => constitution.sections.find((s) => s.id === id)?.title ?? constitution.guardrails.find((g) => g.id === id)?.id ?? id;
   const list = (xs: string[]) => (xs.length ? xs.map((x) => `- ${x}`).join("\n") : "- (none)");
@@ -367,7 +424,7 @@ export function renderMarkdown(record: AnalysisRecord, facts: Facts, constitutio
 | Anchor | ${facts.anchor.url ? `\`${facts.anchor.url}\`` : "none"} — ${anchorLine} |
 | Constitution version | \`${record.constitutionHash}\` |
 
-## Summary
+${renderContext(facts)}## Summary
 
 ${a.summary}
 
@@ -405,7 +462,7 @@ ${list(a.openQuestions)}
 
 ${a.suggestedVote.reason}
 
-## Earlier votes of the DRep
+${renderCommittee(a, committee)}## Earlier votes of the DRep
 
 ${a.pastVotes}
 
@@ -417,7 +474,7 @@ ${a.conflictOfInterest.applies ? `**Applies.** ${a.conflictOfInterest.reason}` :
 
 | Figure | Value | Source | Status |
 | --- | --- | --- | --- |
-${a.figures.map((f) => `| ${f.label} | ${f.value} | \`${f.source}\` | ${figureKind(f.source) === "verified" ? "verified on chain" : "stated by the proposer, not verified"} |`).join("\n") || "| (none) | | | |"}
+${a.figures.map((f) => `| ${f.label} | ${f.value} | \`${f.source}\` | ${figureKind(f.source) === "verified" ? "verified on chain" : f.source.startsWith("COMMITTEE.") ? "stated by a committee member, not verified" : "stated by the proposer, not verified"} |`).join("\n") || "| (none) | | | |"}
 `;
 }
 
@@ -442,6 +499,74 @@ export function rationaleText(analysis: Analysis, analysisUrl: string): string {
     `How this was prepared: an AI analysis (${analysisUrl}) reviewed and decided by Matías Falcone for AdaSouls.`,
     `Cómo se preparó: un análisis hecho con IA (${analysisUrl}), revisado y decidido por Matías Falcone para AdaSouls.`,
   ].join("\n");
+}
+
+/** The committee table (chain + hash checks) followed by the reasons each member gave, as the analyst read them. */
+export function renderCommittee(a: Analysis, committee?: CommitteeRecord): string {
+  if (!committee) return "";
+  const reasons = (a.committeeRationales ?? []).map((c) => {
+    const v = committee.votes.find((x) => x.voterId === c.voter);
+    const who = v?.rationale?.authors.length ? ` (${v.rationale.authors.join(", ")}, as the document names them)` : "";
+    return `- \`${c.voter}\`${who} — **${c.vote}**: ${c.reasons}${c.constitutionIds.length ? ` Cites: ${c.constitutionIds.join(", ")}.` : ""}`;
+  });
+  return `${renderCommitteeTable(committee)}${reasons.length ? `\n### The reasons each member gave (the analyst's reading of verified rationales)\n\n${reasons.join("\n")}\n` : ""}\n`;
+}
+
+/** Voting state, treasury and proposer history: code-derived facts, shown before the model's text. */
+export function renderContext(facts: Facts): string {
+  const out: string[] = [];
+  const v = facts.voting;
+  if (v) {
+    const cls = (name: string, c: { yesPct: number | null; noPct: number | null; votesCast: { yes: number; no: number; abstain: number }; thresholdPct: number | null; meetsThreshold: boolean | null }) =>
+      c.yesPct == null && c.thresholdPct == null && c.votesCast.yes + c.votesCast.no + c.votesCast.abstain === 0
+        ? `| ${name} | — | — | — | ${c.thresholdPct != null ? `${c.thresholdPct}%` : "does not vote / unknown"} | — |`
+        : `| ${name} | ${c.yesPct ?? "unknown"}% | ${c.noPct ?? "unknown"}% | ${c.votesCast.yes} / ${c.votesCast.no} / ${c.votesCast.abstain} | ${c.thresholdPct != null ? `${c.thresholdPct}%` : "unknown"} | ${c.meetsThreshold == null ? "unknown" : c.meetsThreshold ? "yes" : "no"} |`;
+    out.push(
+      `## Where the vote stands (epoch ${v.asOfEpoch}, ${v.fetchedAt})`,
+      "",
+      "| Class | Yes | No | Votes cast (Y / N / A) | Threshold | Meets it |",
+      "| --- | --- | --- | --- | --- | --- |",
+      cls("DReps", v.drep),
+      cls("SPOs", v.spo),
+      cls("Constitutional Committee", v.committee),
+      "",
+      `**Passing now:** ${v.passingNow == null ? "unknown" : v.passingNow ? "yes" : "no"}. ${v.note}`,
+      ""
+    );
+  }
+  const t = facts.treasury;
+  if (t) {
+    const n = t.netChangeLimit;
+    out.push(
+      `## Treasury (epoch ${t.asOfEpoch})`,
+      "",
+      "| | |",
+      "| --- | --- |",
+      `| Treasury balance | ${t.balanceAda ? `${t.balanceAda} ADA` : "unknown"} |`,
+      `| Net Change Limit | ${n ? `${n.ada} ADA for epochs ${n.epochs.from}–${n.epochs.to} (Info action \`${n.actionKey}\`; DRep Yes ${n.drepYesPct ?? "?"}%, ${n.agreed == null ? "agreement unknown" : n.agreed ? "agreed" : "**not agreed by the policy's bar**"}) |` : "none configured |"}`,
+      `| Enacted withdrawals in the period | ${t.enactedInPeriodAda ? `${t.enactedInPeriodAda} ADA` : "unknown"} |`,
+      `| Remaining under the limit | ${t.remainingAda ? `${t.remainingAda} ADA` : "unknown"} |`,
+      `| This action | ${t.thisActionAda} ADA — ${t.fitsRemaining == null ? "fit unknown" : t.fitsRemaining ? "fits" : "**exceeds what remains**"} |`,
+      `| Other open withdrawals | ${t.otherOpenWithdrawalsAda} ADA |`,
+      "",
+      t.note,
+      ""
+    );
+  }
+  const h = facts.proposerHistory;
+  if (h && h.returnAddress) {
+    out.push(
+      `## Other actions from the same return address`,
+      "",
+      h.actions.length
+        ? ["| Action | Type | Proposed | Outcome | Withdrawals | Title (proposer's text) |", "| --- | --- | --- | --- | --- | --- |", ...h.actions.map((a) => `| \`${a.key.slice(0, 8)}…-${a.key.split("-")[1]}\` | ${a.type} | ${a.proposedEpoch ?? "?"} | ${a.outcome} | ${a.withdrawalsAda ? `${a.withdrawalsAda} ADA` : ""} | ${a.titleClaimed ?? ""} |`)].join("\n")
+        : "- (none)",
+      "",
+      h.note,
+      ""
+    );
+  }
+  return out.length ? out.join("\n") + "\n" : "";
 }
 
 /** The CIP-100 rationale draft, from cardano-governance's template shape. The human edits `comment` in review. */

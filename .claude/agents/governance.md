@@ -41,9 +41,9 @@ You do not analyse actions yourself. The analysis comes from the governance anal
 
 Matías gives you the action in one of three forms: `<tx>#<ix>`, `<tx>-<ix>`, or `gov_action1…` / a gov.tools URL.
 
-1. `npm start -- ingest`. It refreshes the open actions, their anchors and the DRep's record. Then find the key with `npm start -- list`, which prints the key and the `gov_action1…` id of each action.
+1. `npm start -- ingest`. It refreshes the open actions, their anchors and the DRep's record. `analyse` takes the action in any of the three forms; `npm start -- list` shows what is stored.
 2. If `data/constitution/current` does not exist, run `npm start -- constitution`.
-3. `npm start -- analyse <tx>-<ix>`.
+3. `npm start -- analyse <the action, as Matías gave it>`. It also takes a Koios snapshot (votes per class, treasury, Constitutional Committee votes and their hash-verified rationales); `--offline` reuses the stored one.
    - Exit 3: the model's answer failed a check, or the model stopped, and nothing was written. Show the problems. Retry once only if they look transient. Otherwise tell Matías and stop.
    - Exit 4: `alma.yaml` refused the command, usually because there is no identity or delegation yet. Tell Matías which step from the README is missing (`alma connect`, or `alma delegate --capabilities analyze,attest`). Do not try to work around it.
    - Exit 2 from ingest: the anchor did not verify. You can still analyse, but put that first in your answer.
@@ -58,6 +58,8 @@ Matías gives you the action in one of three forms: `<tx>#<ix>`, `<tx>-<ix>`, or
 
    Resumen: 3 to 5 lines from analysis.md, with the Constitution ids it cites
    Voto propuesto: <Yes|No|Abstain>, confidence <x> (the analyst's, not a decision). The reason in one or two lines.
+   Estado de la votación: DReps / SPOs / CC against their thresholds, passing now or not (from analysis.md)
+   Comité Constitucional: each member's vote and its reasons in one line, with the ids they cite; say which rationales did not verify
    Votos anteriores del DRep: consistency, from the analysis
    Conflicto de interés: applies / does not apply, and why
    Preguntas abiertas: the important ones

@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AnalysisRejected, loadSystemPrompt } from "./analysis.js";
 import { analyseAction } from "./analyse.js";
+import { loadTreasuryPolicy } from "./context.js";
 import { syncConstitution } from "./constitution-sync.js";
 import { DrepStore } from "./drep.js";
 import { fetchBytes } from "./anchor.js";
@@ -23,7 +24,7 @@ import { ActionStore, ConstitutionStore } from "./store.js";
  * gov watch [--days N] [--json]   new actions since the last run, and those expiring within N days (7); exit 5 if any needs attention
  * gov list                what is stored, with each anchor's verdict
  * gov constitution        the Constitution in force, verified and split into citable sections
- * gov analyse <tx>-<ix>   the analysis: facts + Constitution + the proposer's document -> model -> checks -> files
+ * gov analyse <tx>-<ix>|gov_action1…|GovTool URL [--offline]   the analysis: facts (+ voting state, treasury, proposer history, the Constitutional Committee's votes and rationales, from Koios) + Constitution + the proposer's document -> model -> checks -> files
  * gov review <tx>-<ix> --vote Yes|No|Abstain --reason "..." [--comment-file f | --anchor-url ipfs://… [--anchor-hash h]]
  *                         the human's decision: final rationale + its anchor hash, decision.json, signatures;
  *                         --anchor-url records the rationale GovTool published instead of writing our own
@@ -116,9 +117,14 @@ async function main(argv: string[]): Promise<number> {
     }
     case "analyse":
     case "analyze": {
-      const key = rest.find((a) => !a.startsWith("--"));
+      const input = rest.find((a) => !a.startsWith("--"));
+      if (!input) {
+        console.error("usage: gov analyse <tx>-<ix> | <tx>#<ix> | gov_action1… | GovTool URL [--offline]   (--offline: reuse the stored voting, treasury and committee snapshot)");
+        return 1;
+      }
+      const key = await store.resolveKey(input);
       if (!key) {
-        console.error("usage: gov analyse <tx>-<ix>");
+        console.error(`no stored action matches ${input}; run \`gov ingest\` first (gov list shows what is stored)`);
         return 1;
       }
       const alma = await almaFor("analyse", { actionType: (await store.readOnchain(key))?.proposal_type });
@@ -127,6 +133,12 @@ async function main(argv: string[]): Promise<number> {
       const policy = policyPath ? await readFile(policyPath, "utf8") : env("COI_TERMS") ? `Parties and topics that trigger a conflict of interest: ${env("COI_TERMS")}` : "";
       try {
         await analyseAction(key, store, new ConstitutionStore(env("DATA_DIR", "./data")!), {
+          context: {
+            koios: rest.includes("--offline") ? undefined : new KoiosClient({ baseUrl: env("KOIOS_BASE_URL"), apiKey: env("KOIOS_API_KEY") }),
+            treasuryPolicy: await loadTreasuryPolicy(path.join(projectDir, "context", "treasury.yaml")),
+            // The committee's rationale anchors are fetched like proposal anchors: same limits, same gateways.
+            anchor: anchorOptions(),
+          },
           system: await loadSystemPrompt(promptsDir),
           completer: anthropicCompleter(env("ANALYSIS_MODEL", "claude-opus-5-5")!, env("ANALYSIS_EFFORT", "high") as Effort),
           conflictOfInterestPolicy: policy,

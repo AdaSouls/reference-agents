@@ -5,8 +5,11 @@ import { AnalysisRejected, PROMPT_VERSION, buildPrompt, draftRationale, parseMod
 import { splitConstitution } from "./constitution.js";
 import { relevantVotes, type DrepHistory } from "./drep.js";
 import { renderGovtool } from "./govtool.js";
+import { gatherCommittee, type CommitteeRecord } from "./committee.js";
+import type { FetchAnchorOptions } from "./anchor.js";
+import { contextFacts, gatherContext, type ActionContext, type TreasuryPolicy } from "./context.js";
 import { buildFacts, describeProposalDocument, type Facts } from "./facts.js";
-import { endOfEpoch, type Tip } from "./koios.js";
+import { endOfEpoch, type KoiosClient, type Tip } from "./koios.js";
 import type { Completer, Turn } from "./model.js";
 import { plainTitle } from "./watch.js";
 import type { ActionStore, ConstitutionStore } from "./store.js";
@@ -35,6 +38,12 @@ export interface AnalyseOptions {
   analysisUrlTemplate?: string;
   /** Koios tip, for the approximate end of the voting window in govtool.md; undefined = epoch only. */
   tip?: Tip;
+  /**
+   * Voting state, treasury and proposer history. With `koios`, a fresh
+   * snapshot is taken and stored as context.json; without it the stored
+   * snapshot is used (`--offline`), or none if there is none.
+   */
+  context?: { koios?: KoiosClient; treasuryPolicy: TreasuryPolicy; anchor?: FetchAnchorOptions };
   now?: () => Date;
   log?: (line: string) => void;
 }
@@ -61,7 +70,27 @@ export async function analyseAction(
   const split = text && anchorDigest(new TextEncoder().encode(text)) === hash ? splitConstitution(text) : undefined;
   if (!hash || !split) throw new Error("no verified Constitution stored; run `gov constitution` first");
 
-  const facts = buildFacts(onchain, check);
+  let context: ActionContext | undefined;
+  if (options.context?.koios) {
+    context = await gatherContext(options.context.koios, onchain, options.context.treasuryPolicy, { now: options.now, log });
+    await actions.saveContext(key, context);
+  } else {
+    context = await actions.readContext<ActionContext>(key);
+    if (context) log(`using stored context from ${context.fetchedAt} (epoch ${context.epoch})`);
+    else log("no context: voting state, treasury and proposer history unknown");
+  }
+  let committee: CommitteeRecord | undefined;
+  if (options.context?.koios) {
+    const got = await gatherCommittee(options.context.koios, onchain.proposal_id, { anchor: options.context.anchor, now: options.now, log });
+    committee = got.record;
+    await actions.saveCommittee(key, committee, got.raw);
+  } else {
+    committee = await actions.readCommittee<CommitteeRecord>(key);
+    log(committee ? `using stored committee votes from ${committee.fetchedAt}` : "no committee snapshot: the committee's reasons are unknown");
+  }
+  const allProposals = (await actions.readProposalList()) ?? [];
+  if (context && allProposals.length === 0) log("no stored proposal list: run `gov ingest` for treasury sums and proposer history");
+  const facts = buildFacts(onchain, check, context ? contextFacts(onchain, context, allProposals) : undefined);
   let bytes: Uint8Array | undefined;
   try {
     bytes = new Uint8Array(await readFile(path.join(actions.dir(key), "anchor.bin")));
@@ -70,7 +99,7 @@ export async function analyseAction(
   }
   const document = describeProposalDocument(bytes);
   const pastVotes = options.drepHistory ? relevantVotes(options.drepHistory, facts.type, key) : undefined;
-  const prompt = buildPrompt(options.system, { facts, constitution: split, document, conflictOfInterestPolicy: options.conflictOfInterestPolicy, pastVotes });
+  const prompt = buildPrompt(options.system, { facts, constitution: split, document, conflictOfInterestPolicy: options.conflictOfInterestPolicy, pastVotes, committee });
   log(`analysing ${key} (${facts.type}) with ${options.completer.model}; anchor ${facts.anchor.status}; document ${document.format}`);
 
   const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
@@ -80,7 +109,7 @@ export async function analyseAction(
   for (let attempt = 1; attempt <= maxAttempts && !analysis; attempt++) {
     const answer = await options.completer.complete(prompt.system, prompt.user, undefined, history);
     try {
-      analysis = validateAnalysis(parseModelJson(answer), facts, split, document);
+      analysis = validateAnalysis(parseModelJson(answer), facts, split, document, committee);
     } catch (err) {
       const r =
         err instanceof AnalysisRejected
@@ -113,9 +142,13 @@ export async function analyseAction(
     almaVersion: options.provenance.almaVersion,
     sources: [
       { name: "koios", ref: "/proposal_list", digest: await sha256Hex(new TextEncoder().encode(JSON.stringify(onchain))) },
+      ...(context ? [{ name: "koios" as const, ref: `context.json@${context.fetchedAt}`, digest: await sha256Hex(new TextEncoder().encode(JSON.stringify(context))) }] : []),
+      ...(context && allProposals.length ? [{ name: "koios" as const, ref: "/proposal_list (stored)", digest: await sha256Hex(new TextEncoder().encode(JSON.stringify(allProposals))) }] : []),
       { name: "anchor", ref: facts.anchor.url ?? "(none)", digest: bytes ? anchorDigest(bytes) : null },
       { name: "constitution", ref: hash, digest: hash },
       ...(options.drepHistory ? [{ name: "koios" as const, ref: options.drepHistory.source, digest: options.drepHistory.digest }] : []),
+      ...(committee ? [{ name: "koios" as const, ref: committee.source, digest: committee.digest }] : []),
+      ...(committee?.votes ?? []).filter((v) => v.anchor.status === "verified").map((v) => ({ name: "anchor" as const, ref: v.anchor.url ?? "(none)", digest: v.anchor.digest ?? null })),
     ],
     constitutionHash: hash,
     promptVersion: PROMPT_VERSION,
@@ -139,7 +172,7 @@ export async function analyseAction(
   };
   const url = (options.analysisUrlTemplate ?? "https://github.com/AdaSouls/cardano-governance/blob/main/votes/{key}/analysis.md").replace("{key}", key);
   await writeFile(files.json, JSON.stringify(record, null, 2) + "\n");
-  await writeFile(files.markdown, renderMarkdown(record, facts, split));
+  await writeFile(files.markdown, renderMarkdown(record, facts, split, committee));
   await writeFile(files.rationale, JSON.stringify(draftRationale(record, facts, url), null, 2) + "\n");
   await writeFile(files.govtool, renderGovtool(record, facts, url, {
     title: plainTitle(document.title),
