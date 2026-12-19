@@ -10,6 +10,9 @@ sources:
       - /drep_votes?_drep_id=         # the AdaSouls DRep's own record (DREP_ID)
       - /proposal_voting_summary?_proposal_id=
       - /proposal_votes?_proposal_id=
+      - /cli_protocol_params   (voting thresholds)
+      - /totals?_epoch_no=      (treasury balance)
+      - /tip
       - /drep_info
     trust: "on-chain fields, as reported by one indexer; cross-check planned"
     auth: optional bearer (KOIOS_API_KEY) for higher rate limits
@@ -24,3 +27,6 @@ sources:
     kind: the vote rationale GovTool built from our text and pinned to IPFS
     trust: "untrusted bytes; gov review hashes what it downloads (never a hash copied from a screen), checks it against --anchor-hash when given, and requires a CIP-100 body.comment"
     fetch: "the ipfs:// URL the person pastes, through IPFS_GATEWAY, with size and time limits"
+  - name: treasury-policy
+    kind: committed file (context/treasury.yaml)
+    trust: "AdaSouls' own reading of which Net Change Limit the DReps agreed; each entry cites the Info action and is checked against Koios' vote on it"

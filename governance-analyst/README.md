@@ -15,7 +15,7 @@ Its outputs go to that repository's `votes/`; its code lives here.
 | 0. Watch: actions new since the last run and those whose voting window closes within 7 days, with whether the DRep voted; exit 5 when something needs attention | `gov watch [--days N] [--json]` | **done** |
 | 1. Ingest: list open actions on mainnet via Koios, download each anchor, check blake2b-256 against the on-chain hash, store everything under `data/actions/<tx>-<ix>/` | `gov ingest` | **done** (G1.1) |
 | 2. Constitution: the one in force (latest enacted `NewConstitution` action), bytes verified against its on-chain anchor hash, split into sections and guardrails with stable ids (`art-2-sec-7`, `app-1-s2-1`, `PARAM-03a`) | `gov constitution` | **done** (G1.2) |
-| 3. Analysis: one model call (Claude Opus 5.5) over verified facts, the Constitution in force, the DRep's earlier votes on the same type and the proposer's document quoted as data; structured JSON checked before anything is written (every figure cites a `FACTS` path and matches it, in English and Spanish; every Constitution id exists; the rationale fits GovTool), then `analysis.md`, a draft CIP-100 rationale and `govtool.md` (proposed vote + EN/ES rationale ready to paste) | `gov analyse <tx>-<ix>` | **done** (G1.3) |
+| 3. Analysis: one model call (Claude Opus 5.5) over verified facts (with a Koios snapshot: where the vote stands per class against its threshold, the treasury and its Net Change Limit, the proposer's earlier actions), the Constitutional Committee's votes and the rationale each member anchored (downloaded, accepted only if its blake2b-256 matches the chain, quoted as data), the Constitution in force, the DRep's earlier votes on the same type and the proposer's document quoted as data; structured JSON checked before anything is written (every figure cites a `FACTS` path and matches it, in English and Spanish; every Constitution id exists; one entry per committee vote, with the vote the chain records; the rationale fits GovTool), then `analysis.md`, a draft CIP-100 rationale and `govtool.md` (proposed vote + EN/ES rationale ready to paste) | `gov analyse <tx>-<ix>\|gov_action1…\|GovTool URL [--offline]` | **done** (G1.3) |
 | 4. Review: record the human's Yes / No / Abstain and reason; after voting on GovTool, `--anchor-url ipfs://…` records the file GovTool published (downloaded, hashed here, exact bytes kept) (who may decide comes from `escalation.yaml`), write the final CIP-100 rationale from the draft, compute its anchor hash like `cardano-cli hash anchor-data --file-text` (blake2b-256 of the bytes), and sign analysis and decision with the agent's ALMA key (`.alma/issuer.key`, from `alma connect`) | `gov review <tx>-<ix> --vote … --reason … [--anchor-url …]` | **done** (G1.4) |
 | 5. Publish: copy decided actions into `cardano-governance/votes/<tx>-<ix>/` and regenerate `votes/README.md`; after you commit, `gov anchor` gives the immutable raw URL at that sha and re-checks the hash of what is actually served | `gov publish`, `gov anchor <tx>-<ix> --commit <sha> --check` | **done** (G1.5, files); events to the explorer wait for `alma-attestation/1` |
 
@@ -44,6 +44,7 @@ npx @adasouls/alma-cli delegate --capabilities analyze,attest
                              # once: the principal delegates alma.yaml's capabilities (connect 0.1.3 does not)
 npm start -- whoami          # ALMA id, principal, delegation, almaVersion, kid
 npm start -- analyse <tx>-<ix>   # needs ANTHROPIC_API_KEY; exit 3 = the model's answer failed a check, nothing written
+                                 # takes a Koios snapshot first (votes, thresholds, treasury); --offline reuses the stored one
 npm start -- review <tx>-<ix> --vote No --reason "why"   # writes rationale.jsonld, decision.json, *.sig.json
 npm start -- review <tx>-<ix> --vote No --reason "why" --anchor-url ipfs://<cid>   # after voting on GovTool
 npm start -- publish                      # into $GOVERNANCE_DIR/votes/; then git commit there
@@ -124,8 +125,13 @@ security.md               threat model
 context/sources.yaml      Koios, anchors, Constitution: trust per source
 events/schemas/           cardano.gov.action_observed (more as phases land)
 src/koios.ts              the slice of Koios we read, validated with zod
+src/context.ts            snapshot at analysis time: where the vote stands per class against its threshold,
+                          Net Change Limit (context/treasury.yaml, verified against the DRep vote on it),
+                          enacted withdrawals in the period and what remains, other actions from the same return address
+context/treasury.yaml     the NCL AdaSouls recognises per period, citing the Info action; a new NCL is a PR
+src/committee.ts          the Constitutional Committee's votes (Koios /proposal_votes) and their CIP-136 rationales, hash-verified
 src/anchor.ts             fetch + blake2b-256 verify, size and time limits
-src/store.ts              data/actions/<tx>-<ix>/{onchain.json, anchor.bin, check.json}
+src/store.ts              data/actions/<tx>-<ix>/{onchain.json, anchor.bin, check.json, context.json, cc.json, cc/<voter>.json}; data/koios/proposal_list.json
                           data/constitution/<hash>/{constitution.md, sections.json, source.json}
 src/ingest.ts             the G1.1 pipeline
 src/drep.ts               the DRep's voting record (Koios /drep_votes), data/drep/votes.json
@@ -140,7 +146,7 @@ src/model.ts              the one place the model is called (Anthropic SDK; inje
 src/review.ts             gov review: decision.json, final rationale + anchor hash, signatures
 src/signing.ts            analysis key (PKCS#8), alma-core issuer-signature shape, verifyRecord
 src/publish.ts            gov publish (votes/ + README index), gov anchor (immutable URL + hash check), gov hash
-prompts/analyse.v3.md     the system prompt, versioned (v1, v2 kept for older analyses)
+prompts/analyse.v4.md     the system prompt, versioned (v1–v3 kept for older analyses)
 src/cli.ts                gov ingest | list
 test/                     fixtures recorded; nothing touches the network
 ```
@@ -199,6 +205,12 @@ first five analyses cold) is a process, not code.
   `meta_url`/`meta_hash`; the vote may not be indexed yet when you run it).
 - Expiry dates in `gov watch` are the end of the expiration epoch computed
   from the tip; GovTool's date is the one to trust when they differ.
+- The Net Change Limit is a reading of the DRep vote on an Info action, not
+  a ledger state: `context/treasury.yaml` writes that reading down with the
+  action it cites, and the code checks the DRep Yes against the bar. The
+  Constitutional Committee's threshold is its quorum, not a protocol
+  parameter: reported as unknown. ParameterChange DRep thresholds depend on
+  the parameter group: reported as unknown.
 - One indexer (Koios). `security.md` names cross-checking against a second
   provider as the mitigation for a lying indexer; not built.
 - `ipfs://` anchors go through `IPFS_GATEWAY` (default in `.env.example`:
