@@ -8,13 +8,14 @@
     "setup": "tsx src/setup.ts",
     "start": "tsx src/index.ts",
     "pay-from-wallet": "tsx src/pay-from-wallet.ts",
+    "attempt-outside-limits": "tsx src/attempt-outside-limits.ts",
     "build": "tsc -p tsconfig.json",
     "lint": "eslint .",
     "test": "vitest run"
   },
   "dependencies": {
     "@adasouls/alma-manifest": "^0.2.1",
-    "@adasouls/sdk": "^0.8.0",
+    "@adasouls/sdk": "^0.10.0",
     "dotenv": "^16.4.5",
     "viem": "2.57.5"
   },

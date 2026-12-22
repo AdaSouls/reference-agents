@@ -82,6 +82,38 @@ the test suite doesn't need a live Auth0 token — the two can't silently
 drift since there's only one manifest, not two hand-written copies of
 its values.
 
+## Paying from the owner's Safe, inside an on-chain role
+
+Set `ROLES_MODIFIER` and `ROLE_KEY` and the agent's work wallet is its
+owner's Safe. `AGENT_WALLET_PRIVATE_KEY` is then only the agent's
+signer: it holds no funds, and it sends each authorized payment through
+the Safe's Zodiac Roles Modifier (`rolesPayment` in the SDK). The chain
+refuses anything outside the role the owners signed, whatever this code
+or AdaSouls says.
+
+`pilot/alma.yaml` holds the rules of the one-agent pilot on Base
+Sepolia, scaled down for test USDC: approval above 1 USDC, at most 2 per
+payment and 3 per day. The same file gives the role (adasouls-engine,
+`npm run apply-roles`, signed by the Safe's owners) and the policy
+(adasouls-api, `npm run setup-pilot`), so the two can't drift.
+
+```bash
+npm run pay-from-wallet -- 0.5          # inside the limits: authorized, sent through the role, verified
+npm run pay-from-wallet -- 1.5          # above the approval threshold: held, nothing is sent (exit code 2)
+npm run attempt-outside-limits -- 1.5   # held, then sent anyway: the chain blocks it
+```
+
+`attempt-outside-limits` does on purpose what the guarded wallet exists
+to prevent: it ignores AdaSouls' answer and sends the payment with the
+agent's key. The transaction is mined as failed, nothing moves, and it
+prints why (`ParameterGreaterThanAllowed`, `OrViolation` for a payee
+that isn't listed, `AllowanceExceeded`). Pass a second argument to try
+another payee address.
+
+Run on Base Sepolia on 2026-12-22 against a local adasouls-api: 1.5 USDC
+was held for approval, and the transfer sent anyway failed on chain with
+`ParameterGreaterThanAllowed`. Not yet run: a payment inside the limits.
+
 ## Known gaps
 
 - `npm run pay-from-wallet` is covered by mocked tests
