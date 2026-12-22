@@ -1,0 +1,23 @@
+# The one-agent pilot on Base Sepolia. Amounts are scaled down for test
+# USDC: the approval threshold of 1 USDC stands for "no payment over $500
+# without approval".
+kind: Agent
+version: alma/v1
+metadata:
+  name: treasury-agent
+identity:
+  type: agent
+capabilities:
+  - pay
+authority:
+  allowedAssets:
+    - USDC
+  maxTransaction:
+    USDC: "2"
+  humanApprovalThreshold:
+    USDC: "1"
+  dailySpend:
+    USDC: "3"
+integrations:
+  wallet: safe
+  chain: base-sepolia
