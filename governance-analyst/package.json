@@ -18,7 +18,7 @@
   "dependencies": {
     "@adasouls/alma-core": "^0.10.0",
     "@adasouls/alma-manifest": "^0.2.1",
-    "@anthropic-ai/sdk": "^0.91.1",
+    "@anthropic-ai/sdk": "^1.25.0",
     "@noble/hashes": "^1.7.1",
     "dotenv": "^16.4.5",
     "undici": "^7.30.1",
@@ -31,7 +31,7 @@
     "tsx": "^4.19.2",
     "typescript": "^5.6.0",
     "typescript-eslint": "^8.79.0",
-    "vitest": "^4.1.11"
+    "vitest": "^5.1.2"
   },
   "license": "MIT",
   "overrides": {
